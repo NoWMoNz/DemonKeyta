@@ -5,15 +5,37 @@ import { PERKS, PerkDef } from '../data/perks';
 import { STAGES } from '../data/stages';
 import { Audio } from '../audio/AudioEngine';
 import type { RunState } from '../systems/ProgressionSystem';
+import { Coop } from '../net/Coop';
+import { Net } from '../net/Net';
 
 /** Stage-clear reward: choose 1 of 3 perks. */
 export class UpgradeScene extends Phaser.Scene {
   private run!: RunState;
+  /** online co-op host: the guest's run (the guest picks its own perk) */
+  private run2: RunState | null = null;
   private chosen = false;
+  private waitingPartner = false;
 
   constructor() { super('Upgrade'); }
 
-  init(data: { run: RunState }) { this.run = data.run; this.chosen = false; }
+  init(data: { run: RunState; run2?: RunState }) {
+    this.run = data.run;
+    this.run2 = Coop.isHost && data.run2 ? data.run2 : null;
+    this.chosen = false;
+    this.waitingPartner = false;
+  }
+
+  update() {
+    // the partner left while we waited for their pick: carry on alone
+    if (this.waitingPartner && !Coop.active) {
+      this.waitingPartner = false;
+      this.run.stage++;
+      this.run.armor = this.run.maxArmor;
+      this.scene.stop('HUD');
+      this.scene.stop('Game');
+      this.scene.start('Game', { run: this.run });
+    }
+  }
 
   create() {
     this.cameras.main.fadeIn(400);
@@ -58,10 +80,19 @@ export class UpgradeScene extends Phaser.Scene {
   private choose(perk: PerkDef) {
     if (this.chosen) return;
     this.chosen = true;
+    if (Coop.isGuest) {
+      // the host owns both runs: just tell it what we picked
+      Net.send('perk', perk.id);
+      Audio.sfx('buff');
+      this.cameras.main.flash(300, 255, 240, 200);
+      this.waiting();
+      return;
+    }
     perk.apply(this.run);
     this.run.perks.push(perk.id);
     Audio.sfx('buff');
     this.cameras.main.flash(300, 255, 240, 200);
+    if (Coop.active) { this.coopNext(perk); return; }
     this.time.delayedCall(500, () => {
       this.cameras.main.fadeOut(400);
       this.time.delayedCall(420, () => {
@@ -72,5 +103,29 @@ export class UpgradeScene extends Phaser.Scene {
         this.scene.start('Game', { run: this.run });
       });
     });
+  }
+
+  private waiting() {
+    const t = text(this, GAME_W / 2, GAME_H - 30, 'รอคู่หูเลือกพรอยู่นะ...', 8, TEXT_COLORS.pink).setOrigin(0.5);
+    this.tweens.add({ targets: t, alpha: 0.4, duration: 600, yoyo: true, repeat: -1 });
+  }
+
+  /** Host: wait for the guest's perk, then both heroes go to the next stage. */
+  private coopNext(_perk: PerkDef) {
+    this.waitingPartner = true;
+    const go = () => {
+      const run2 = this.run2;
+      const id = Coop.perk2;
+      if (!run2 || !id) return;
+      Coop.onPerk2 = null;
+      this.waitingPartner = false;
+      const p2 = PERKS.find((p) => p.id === id);
+      if (p2) { p2.apply(run2); run2.perks.push(p2.id); }
+      for (const r of [this.run, run2]) { r.stage++; r.armor = r.maxArmor; }
+      this.cameras.main.fadeOut(400);
+      this.time.delayedCall(420, () => Coop.startStage([this.run, run2]));
+    };
+    if (Coop.perk2) this.time.delayedCall(500, go);
+    else { this.waiting(); Coop.onPerk2 = () => this.time.delayedCall(300, go); }
   }
 }

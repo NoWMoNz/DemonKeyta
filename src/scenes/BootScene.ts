@@ -45,6 +45,8 @@ export class BootScene extends Phaser.Scene {
     const frames = (...keys: string[]) => keys.map((key) => ({ key }));
     a.create({ key: 'hero_idle', frames: frames('hero_idle0', 'hero_idle1'), frameRate: 2.5, repeat: -1 });
     a.create({ key: 'hero_walk', frames: frames('hero_walk0', 'hero_walk1', 'hero_walk2', 'hero_walk3'), frameRate: 10, repeat: -1 });
+    a.create({ key: 'hero2_idle', frames: frames('hero2_idle0', 'hero2_idle1'), frameRate: 2.5, repeat: -1 });
+    a.create({ key: 'hero2_walk', frames: frames('hero2_walk0', 'hero2_walk1', 'hero2_walk2', 'hero2_walk3'), frameRate: 10, repeat: -1 });
     a.create({ key: 'lover_idle', frames: frames('lover_idle0', 'lover_idle1'), frameRate: 2.5, repeat: -1 });
     a.create({ key: 'lover_walk', frames: frames('lover_walk0', 'lover_walk1', 'lover_walk2', 'lover_walk1'), frameRate: 8, repeat: -1 });
     a.create({ key: 'queen_idle', frames: frames('queen_idle0', 'queen_idle1'), frameRate: 2.5, repeat: -1 });

@@ -48,6 +48,10 @@ export class DialogueBox {
   private voice: SfxName = 'text';
   private lineStart = 0;
   active = false;
+  /** Online co-op host: told when each line starts, so the guest can show the same line. */
+  onLine: ((i: number) => void) | null = null;
+  /** Online co-op guest: clicks ask the host to advance instead of advancing here. */
+  remoteAdvance: (() => void) | null = null;
 
   constructor(private scene: Phaser.Scene, depth = 1000) {
     const y = GAME_H - BOX_H - 8;
@@ -79,9 +83,20 @@ export class DialogueBox {
     this.active = true;
     this.root.setVisible(true).setAlpha(0);
     this.scene.tweens.add({ targets: this.root, alpha: 1, duration: 150 });
-    for (const l of lines) await this.showLine(l);
+    for (let i = 0; i < lines.length; i++) {
+      this.onLine?.(i);
+      await this.showLine(lines[i]);
+    }
     this.root.setVisible(false);
     this.active = false;
+  }
+
+  /** Guest side of a shared cutscene: show line i of lines chosen by the host. */
+  showRemote(l: Line) {
+    this.resolveLine = null;
+    this.active = true;
+    this.root.setVisible(true).setAlpha(1);
+    this.showLine(l);
   }
 
   /** Show a single line (box stays open). */
@@ -145,7 +160,13 @@ export class DialogueBox {
     this.arrow.setVisible(true);
   }
 
-  private advance() {
+  advance() {
+    if (this.remoteAdvance && this.active) {
+      if (this.scene.time.now - this.lineStart < 250) return;
+      if (this.typing) this.finishTyping();
+      else this.remoteAdvance();
+      return;
+    }
     if (!this.active || !this.resolveLine) return;
     // ignore clicks in the first moments of a line (prevents accidental skipping while fighting)
     if (this.scene.time.now - this.lineStart < 250) return;

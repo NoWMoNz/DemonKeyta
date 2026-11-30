@@ -6,15 +6,18 @@ import { INTRO } from '../data/story';
 import { Audio } from '../audio/AudioEngine';
 import type { RunState } from '../systems/ProgressionSystem';
 import { wait } from '../utils/helpers';
+import { Coop } from '../net/Coop';
+import { text } from '../ui/widgets';
 
 /** The King gives the hero his mission. */
 export class IntroScene extends Phaser.Scene {
   private run!: RunState;
+  private run2: RunState | null = null;
   private done = false;
 
   constructor() { super('Intro'); }
 
-  init(data: { run: RunState }) { this.run = data.run; this.done = false; }
+  init(data: { run: RunState; run2?: RunState }) { this.run = data.run; this.run2 = data.run2 ?? null; this.done = false; }
 
   create() {
     Audio.playMusic('menu');
@@ -62,6 +65,21 @@ export class IntroScene extends Phaser.Scene {
     if (this.done) return;
     this.done = true;
     this.cameras.main.fadeOut(600);
+    if (Coop.isGuest) {
+      // the host starts the stage for both of us
+      this.time.delayedCall(650, () => {
+        const t = text(this, GAME_W / 2, GAME_H / 2, 'รอคู่หูดูฉากเปิดให้จบ...', 8, TEXT_COLORS.pink).setOrigin(0.5).setScrollFactor(0).setDepth(3000);
+        this.cameras.main.resetFX();
+        this.add.rectangle(0, 0, GAME_W, GAME_H, 0x000000, 1).setOrigin(0).setDepth(2999);
+        this.tweens.add({ targets: t, alpha: 0.4, duration: 600, yoyo: true, repeat: -1 });
+      });
+      return;
+    }
+    if (Coop.isHost && this.run2) {
+      const runs = [this.run, this.run2];
+      this.time.delayedCall(650, () => Coop.startStage(runs));
+      return;
+    }
     this.time.delayedCall(650, () => this.scene.start('Game', { run: this.run }));
   }
 }

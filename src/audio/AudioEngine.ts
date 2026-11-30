@@ -45,6 +45,9 @@ class Engine {
   private nextTime = 0;
   private lastPlayed: Record<string, number> = {};
   private duck = 1;
+  /** Online co-op: the host forwards sounds and music to the guest. */
+  onSfx: ((name: SfxName) => void) | null = null;
+  onMusic: ((id: TrackId | null) => void) | null = null;
 
   /** Must be called from a user gesture (browser autoplay policy). */
   unlock() {
@@ -82,6 +85,7 @@ class Engine {
 
   // ---------------- MUSIC ----------------
   playMusic(id: TrackId | null) {
+    this.onMusic?.(id);
     if (id === this.current) return;
     this.current = id;
     if (!id) { this.parsed = null; return; }
@@ -193,6 +197,7 @@ class Engine {
 
   /** Play a named sound effect; rate-limited per name to avoid stacking. */
   sfx(name: SfxName, minGapMs = 30) {
+    this.onSfx?.(name);
     if (!this.ctx || !Settings.data.sfx) return;
     const now = performance.now();
     if (now - (this.lastPlayed[name] ?? 0) < minGapMs) return;

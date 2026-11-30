@@ -3,8 +3,8 @@ import { DEPTH, SOLID_TILES, T, TILE, WORLD_ZOOM, TEXT_COLORS, FONT } from '../g
 import { STAGES, StageDef } from '../data/stages';
 import { ENEMIES, EnemyId } from '../data/enemies';
 import { WEAPONS, WeaponId, CHEST_POOL, RARITY_COLOR } from '../data/weapons';
-import { NOTES, BOSS_INTRO, QUEEN_PREFIGHT, QUEEN_PHASE2, QUEEN_PHASE3 } from '../data/story';
-import { Player } from '../entities/Player';
+import { NOTES, BOSS_INTRO, QUEEN_PREFIGHT, QUEEN_PHASE2, QUEEN_PHASE3, Line } from '../data/story';
+import { Player, RemoteState } from '../entities/Player';
 import { Enemy } from '../entities/Enemy';
 import { DemonQueen } from '../entities/DemonQueen';
 import { Bullet, BulletOpts } from '../entities/Projectile';
@@ -12,12 +12,16 @@ import { generateDungeon, Dungeon, Room } from '../systems/DungeonGenerator';
 import { Fx } from '../systems/Fx';
 import { Input } from '../systems/InputState';
 import { RunState, newRun, Progress } from '../systems/ProgressionSystem';
-import { Audio } from '../audio/AudioEngine';
+import { Audio, SfxName } from '../audio/AudioEngine';
+import type { TrackId } from '../audio/music';
 import { RNG } from '../utils/rng';
 import { dist, pointToRay } from '../utils/math';
 import { wait, isTouchDevice } from '../utils/helpers';
 import { fontStyle, setTextAuto } from '../ui/thai';
 import { Cheat } from '../systems/Cheat';
+import { Net } from '../net/Net';
+import { Coop } from '../net/Coop';
+import { MirrorHost, MirrorGuest, Snapshot } from '../net/Mirror';
 import type { HUDScene } from './HUDScene';
 
 interface Interactable {
@@ -27,9 +31,10 @@ interface Interactable {
   labelColor?: string;
   sprite: Phaser.GameObjects.Image;
   extra?: Phaser.GameObjects.GameObject[];
-  onInteract: () => void;
+  onInteract: (p: Player) => void;
   enabled: boolean;
-  walkIn?: boolean;
+  /** notes are read on each screen by itself in co-op */
+  note?: boolean;
 }
 
 interface Pickup {
@@ -40,22 +45,61 @@ interface Pickup {
   shadow: Phaser.GameObjects.Image;
 }
 
+/** solo: one hero. host: runs the world for both heroes. guest: draws the host's world, moves its own hero. */
+export type GameMode = 'solo' | 'host' | 'guest';
+
+/** What the partner screen needs to know about the other hero. */
+export interface PartnerInfo { x: number; y: number; hp: number; maxHp: number; armor: number; maxArmor: number; dead: boolean; tex: string }
+
+/** Game state sent with every snapshot (host -> guest). */
+interface NetState {
+  c: number; // cutscene
+  r2: RunState; // guest hero's run (authoritative copy)
+  b2: number[]; // guest hero buffs: rage, haste, shield (ms)
+  i2: number; // guest hero invulnerability (ms)
+  sh: number; // guest hero ms since last hit
+  d2: number; // guest hero is down
+  p1: number[]; // host hero: x, y, hp, maxHp, armor, maxArmor, down
+  boss: (number | string)[] | 0; // hp, maxHp, id
+  rm: string; // room flags
+  ar: number; // active (locked) room
+  pr: (string | number)[] | 0; // interact prompt for the guest hero: label, color, x, y
+  en: number[][]; // enemies: x, y, hp%, bar width, elite, show bar
+}
+
+const SNAP_MS = 50;
+const SEND_MS = 33;
+const REVIVE_MS = 2200;
+const NO_FORWARD = new Set<SfxName>(['step', 'text', 'textQueen', 'textLover', 'click', 'hover']);
+
 export class GameScene extends Phaser.Scene {
   stageIndex = 0;
   stage!: StageDef;
+  mode: GameMode = 'solo';
+  /** number of heroes in this run (1 or 2) */
+  heroCount = 1;
+  /** runs[0] = player 1 (host), runs[1] = player 2 (guest) */
+  runs: RunState[] = [];
+  /** the run of the hero on this screen */
   run!: RunState;
   dungeon!: Dungeon;
   layer!: Phaser.Tilemaps.TilemapLayer;
+  /** heroes simulated on this screen (the guest only has its own) */
+  players: Player[] = [];
+  /** the hero on this screen */
   player!: Player;
   enemies!: Phaser.Physics.Arcade.Group;
   pBullets!: Phaser.Physics.Arcade.Group;
   eBullets!: Phaser.Physics.Arcade.Group;
   fx!: Fx;
   cutscene = false;
+  /** co-op pause menu open: the world keeps running but this hero stands still */
+  inputBlocked = false;
   currentRoom: Room | null = null;
   activeRoom: Room | null = null;
   bossTarget: Enemy | null = null;
   queen: DemonQueen | null = null;
+  seed = 0;
   private rng = new RNG();
   private interactables: Interactable[] = [];
   private pickups: Pickup[] = [];
@@ -72,39 +116,82 @@ export class GameScene extends Phaser.Scene {
   private voidLayers: { layer: Phaser.GameObjects.TileSprite; k: number; drift?: number }[] = [];
   private keys!: Record<string, Phaser.Input.Keyboard.Key>;
   private ambient: Phaser.GameObjects.Particles.ParticleEmitter | null = null;
+  // ---- online co-op
+  mirror: MirrorHost | null = null;
+  private world: MirrorGuest | null = null;
+  private netOff: (() => void)[] = [];
+  private guestReady = false;
+  private snapTimer = 0;
+  private sendTimer = 0;
+  private netSfxMuted = 0;
+  private p2Use = false;
+  private p2Prompt: Interactable | null = null;
+  private downMarks = new Map<Player, { heart: Phaser.GameObjects.Image; ring: Phaser.GameObjects.Image; t: number }>();
+  /** guest: latest state from the host */
+  private net: NetState | null = null;
+  private lastActive = -1;
+  private remoteLines: Line[] = [];
+  private resyncAt = 0;
 
   constructor() { super('Game'); }
 
-  init(data: { run?: RunState; toBoss?: boolean }) {
-    this.run = data.run ?? newRun();
+  init(data: { run?: RunState; run2?: RunState; toBoss?: boolean; seed?: number }) {
+    this.mode = Coop.active && data.run2 ? (Coop.isHost ? 'host' : 'guest') : 'solo';
+    const run = data.run ?? newRun();
+    this.runs = this.mode === 'solo' ? [run] : [run, data.run2!];
+    this.heroCount = this.runs.length;
+    this.run = this.mode === 'guest' ? this.runs[1] : this.runs[0];
+    this.seed = data.seed ?? ((Math.random() * 0xffffffff) >>> 0);
+    this.rng = new RNG(this.seed);
     this.toBoss = !!data.toBoss;
-    this.stageIndex = this.run.stage;
+    this.stageIndex = this.runs[0].stage;
     this.stage = STAGES[this.stageIndex];
     this.cutscene = false;
+    this.inputBlocked = false;
     this.currentRoom = null;
     this.activeRoom = null;
     this.bossTarget = null;
     this.queen = null;
     this.interactables = [];
     this.pickups = [];
+    this.players = [];
     this.pendingSpawns = 0;
     this.wavesLeft = 0;
     this.roomOrder = 0;
     this.ending = false;
+    this.mirror = null;
+    this.world = null;
+    this.netOff = [];
+    this.guestReady = false;
+    this.p2Use = false;
+    this.p2Prompt = null;
+    this.downMarks = new Map();
+    this.net = null;
+    this.lastActive = -1;
     Input.reset();
   }
 
   get hud() { return this.scene.get('HUD') as HUDScene; }
+  get coop() { return this.mode !== 'solo'; }
+  get isGuest() { return this.mode === 'guest'; }
+  private get anyAlive() { return this.players.some((p) => p.alive); }
 
   create() {
-    if (!this.toBoss) {
+    const guest = this.isGuest, host = this.mode === 'host';
+    if (this.mode === 'solo' && !this.toBoss) {
       Progress.checkpoint(this.run);
       Progress.bossCheckpoint(null);
     }
+    if (host && !this.toBoss) Coop.checkpoint(this.runs);
     this.cameras.main.setBackgroundColor(this.stage.bg);
     this.fx = new Fx(this);
+    if (host) {
+      this.mirror = new MirrorHost(this);
+      this.fx.net = this.mirror;
+    }
+    if (guest) this.world = new MirrorGuest(this);
 
-    // ---------------- dungeon & tilemap ----------------
+    // ---------------- dungeon & tilemap (identical on both screens: same seed) ----------------
     this.dungeon = generateDungeon(this.stage, this.rng);
     const d = this.dungeon;
     const map = this.make.tilemap({ data: d.tiles, tileWidth: TILE, tileHeight: TILE });
@@ -112,7 +199,7 @@ export class GameScene extends Phaser.Scene {
     this.layer = map.createLayer(0, ts, 0, 0)!;
     this.layer.setCollision(SOLID_TILES);
     this.layer.setDepth(DEPTH.FLOOR);
-    this.buildVoid();
+    this.statics(() => this.buildVoid());
     // soft shadows cast by walls/obstacles onto the floor (light comes from the top-left)
     const shades = this.add.blitter(0, 0, 'wallshade').setDepth(DEPTH.FLOOR + 0.5);
     const sides = this.add.blitter(0, 0, 'sideshade').setDepth(DEPTH.FLOOR + 0.5);
@@ -131,11 +218,19 @@ export class GameScene extends Phaser.Scene {
     this.enemies = this.physics.add.group({ runChildUpdate: true });
     this.pBullets = this.physics.add.group({ classType: Bullet, maxSize: 260, runChildUpdate: true });
     this.eBullets = this.physics.add.group({ classType: Bullet, maxSize: 600, runChildUpdate: true });
-    this.decorate();
+    this.statics(() => this.decorate());
 
-    // ---------------- player ----------------
+    // ---------------- heroes ----------------
     const sr = d.start;
-    this.player = new Player(this, sr.cx * TILE + 8, (sr.cy + 1) * TILE + 8, this.run);
+    const sx = sr.cx * TILE + 8, sy = (sr.cy + 1) * TILE + 8;
+    if (this.mode === 'solo') this.players = [new Player(this, sx, sy, this.runs[0])];
+    else if (host) {
+      const p1 = new Player(this, sx - 10, sy, this.runs[0], 0, 'local');
+      // the guest draws its own hero: don't replicate this copy
+      const p2 = this.mirror!.quiet(() => new Player(this, sx + 10, sy, this.runs[1], 1, 'remote'));
+      this.players = [p1, p2];
+    } else this.players = [new Player(this, sx + 10, sy, this.runs[1], 1, 'proxy')];
+    this.player = this.players.find((p) => p.kind !== 'remote')!;
     sr.visited = true; sr.discovered = true;
     if (this.toBoss) {
       // "Retry boss": skip straight to the boss door with earlier rooms already cleared
@@ -147,22 +242,30 @@ export class GameScene extends Phaser.Scene {
       const door = b.doors[1] ?? b.doors[0];
       const ox = door.x < b.x0 ? -2 : door.x > b.x1 ? 2 : 0;
       const oy = door.y < b.y0 ? -2 : door.y > b.y1 ? 2 : 0;
-      this.player.setPosition((door.x + ox) * TILE + 8, (door.y + oy) * TILE + 8);
+      const bx = (door.x + ox) * TILE + 8, by = (door.y + oy) * TILE + 8;
+      for (const p of this.players) {
+        const off = this.coop ? (p.index ? 8 : -8) : 0; // side by side in front of the door
+        p.setPosition(bx + (oy ? off : 0), by + (ox ? off : 0));
+      }
     }
     sr.links.forEach((id) => (d.rooms[id].discovered = true));
 
     // ---------------- physics ----------------
-    this.physics.add.collider(this.player, this.layer);
-    this.physics.add.collider(this.enemies, this.layer);
-    this.physics.add.collider(this.enemies, this.enemies);
-    this.physics.add.collider(this.pBullets, this.layer, (b) => this.bulletWall(b as Bullet));
-    this.physics.add.collider(this.eBullets, this.layer, (b) => this.bulletWall(b as Bullet), (b) => !(b as Bullet).noWall);
-    this.physics.add.overlap(this.pBullets, this.enemies, (b, e) => this.bulletHitEnemy(b as Bullet, e as Enemy));
-    this.physics.add.overlap(this.player, this.eBullets, (_p, b) => this.bulletHitPlayer(b as Bullet));
-    this.physics.add.overlap(this.player, this.enemies, (_p, e) => {
-      const en = e as Enemy;
-      if (en.canContact) this.player.hurt(en.def.contact, en.x, en.y);
-    });
+    for (const p of this.players) if (p.kind !== 'remote') this.physics.add.collider(p, this.layer);
+    if (!guest) {
+      this.physics.add.collider(this.enemies, this.layer);
+      this.physics.add.collider(this.enemies, this.enemies);
+      this.physics.add.collider(this.pBullets, this.layer, (b) => this.bulletWall(b as Bullet));
+      this.physics.add.collider(this.eBullets, this.layer, (b) => this.bulletWall(b as Bullet), (b) => !(b as Bullet).noWall);
+      this.physics.add.overlap(this.pBullets, this.enemies, (b, e) => this.bulletHitEnemy(b as Bullet, e as Enemy));
+      for (const p of this.players) {
+        this.physics.add.overlap(p, this.eBullets, (_p, b) => this.bulletHitPlayer(p, b as Bullet));
+        this.physics.add.overlap(p, this.enemies, (_p, e) => {
+          const en = e as Enemy;
+          if (en.canContact) p.hurt(en.def.contact, en.x, en.y);
+        });
+      }
+    }
 
     // ---------------- camera ----------------
     const cam = this.cameras.main;
@@ -171,11 +274,12 @@ export class GameScene extends Phaser.Scene {
     cam.startFollow(this.player, true, 0.14, 0.14);
     cam.fadeIn(500);
 
-    this.prompt = this.add.text(0, 0, '', { fontFamily: FONT, fontSize: '8px', color: TEXT_COLORS.white, stroke: '#000', strokeThickness: 3 })
-      .setOrigin(0.5, 1).setScale(0.5).setDepth(DEPTH.TEXT).setVisible(false);
-    this.hpBars = this.add.graphics().setDepth(DEPTH.TEXT - 1);
-
-    this.setupAmbient();
+    this.statics(() => {
+      this.prompt = this.add.text(0, 0, '', { fontFamily: FONT, fontSize: '8px', color: TEXT_COLORS.white, stroke: '#000', strokeThickness: 3 })
+        .setOrigin(0.5, 1).setScale(0.5).setDepth(DEPTH.TEXT).setVisible(false);
+      this.hpBars = this.add.graphics().setDepth(DEPTH.TEXT - 1);
+      this.setupAmbient();
+    });
     this.setupInput();
 
     // ---------------- HUD ----------------
@@ -184,7 +288,339 @@ export class GameScene extends Phaser.Scene {
     this.time.delayedCall(60, () => this.hud.showStageTitle(this.stage.subtitle, this.stage.name));
     Audio.playMusic(this.stage.music);
 
-    this.events.once('shutdown', () => { this.ambient?.destroy(); });
+    if (host) this.setupHostNet();
+    if (guest) this.setupGuestNet();
+    this.events.once('shutdown', () => {
+      this.ambient?.destroy();
+      this.netOff.forEach((f) => f());
+      this.netOff = [];
+      Audio.onSfx = null;
+      Audio.onMusic = null;
+    });
+  }
+
+  /** Scenery that both screens build on their own (not replicated). */
+  private statics<T>(fn: () => T): T { return this.mirror ? this.mirror.quiet(fn) : fn(); }
+  /** Things that must be replicated even while building scenery (chests, the Queen...). */
+  private dynamic<T>(fn: () => T): T { return this.mirror ? this.mirror.track(fn) : fn(); }
+
+  // =====================================================================
+  // ONLINE CO-OP
+  // =====================================================================
+  private setupHostNet() {
+    const p2 = this.players[1];
+    const on = (t: string, h: (d: never) => void) => this.netOff.push(Net.on(t, h as (d: unknown) => void));
+    on('p2', (st: RemoteState) => { if (st.seq >= p2.tpSeq) p2.remote = st; });
+    on('act', ([a, v]: [string, number]) => {
+      if (a === 'atk') p2.remoteAttack(v);
+      else if (a === 'swap') p2.swapWeapon();
+      else if (a === 'use') this.p2Use = true;
+      else if (a === 'dlgAdv') this.hud.dialogue.advance();
+    });
+    on('ready', (seed: number) => {
+      if (seed !== this.seed) return;
+      this.guestReady = true;
+      this.mirror!.resync();
+      this.mirror!.dropEvents(); // effects from before the guest was ready are stale
+      // let a late guest catch up on a running boss fight
+      if (this.bossTarget) this.mirror!.event('boss', this.bossTarget.def.name);
+    });
+    on('resync', () => this.mirror!.resync());
+    Audio.onSfx = (name) => { if (!this.netSfxMuted && !NO_FORWARD.has(name)) this.mirror?.event('sfx', name); };
+    Audio.onMusic = (id) => this.mirror?.event('mus', id);
+    this.netOff.push(Coop.onLostPartner(() => {
+      if (!this.scene.isActive() && !this.scene.isPaused()) return false;
+      this.dropPartner();
+      return true;
+    }));
+  }
+
+  private setupGuestNet() {
+    const on = (t: string, h: (d: never) => void) => this.netOff.push(Net.on(t, h as (d: unknown) => void));
+    on('snap', (s: Snapshot) => this.applySnapshot(s));
+    on('upg', () => {
+      // the host walked into the portal: pick our own perk
+      this.cutscene = true;
+      this.scene.pause();
+      this.scene.launch('Upgrade', { run: this.run });
+    });
+    Net.send('ready', this.seed);
+  }
+
+  /** The partner disconnected: the host keeps playing alone. */
+  private dropPartner() {
+    const p2 = this.players[1];
+    if (!p2) return;
+    this.downMarks.get(p2)?.heart.destroy();
+    this.downMarks.get(p2)?.ring.destroy();
+    this.downMarks.delete(p2);
+    p2.destroy();
+    this.players = [this.players[0]];
+    this.mode = 'solo';
+    this.mirror = null;
+    this.fx.net = null;
+    Audio.onSfx = null;
+    Audio.onMusic = null;
+    this.hud.toast('คู่หูหลุดการเชื่อมต่อ', TEXT_COLORS.red, 'เล่นต่อคนเดียวได้เลย');
+    if (this.players[0].dead) this.onPlayerDeath(this.players[0]);
+  }
+
+  /** Host: queue an event for the guest (no-op otherwise). */
+  private send(...ev: unknown[]) { this.mirror?.event(...ev); }
+
+  /** Guest: send an action of our hero to the host. */
+  proxyAction(a: 'atk' | 'swap' | 'use' | 'dlgAdv', v?: number) { Net.send('act', [a, v ?? 0]); }
+
+  /** Run fn without forwarding its sounds to the guest. */
+  withoutNetSfx(fn: () => void) {
+    this.netSfxMuted++;
+    try { fn(); } finally { this.netSfxMuted--; }
+  }
+
+  /** Screen shake felt only by the hero who caused it. */
+  shakeFor(p: Player, intensity: number, duration: number) {
+    if (p.kind === 'remote') this.send('fx', 'shake', [intensity, duration]);
+    else this.fx.local(() => this.fx.shake(intensity, duration));
+  }
+
+  /** Hit feedback for the hero who got hurt (their own screen only). */
+  playerHurtFeedback(p: Player, kx: number, ky: number, real: boolean) {
+    if (p.kind === 'remote') { this.send('hurt', Math.round(kx), Math.round(ky), real ? 1 : 0); return; }
+    if (real) {
+      this.fx.local(() => this.fx.shake(0.008, 160));
+      this.events.emit('player-hurt');
+    }
+  }
+
+  /** A toast for everyone (target null) or for one hero's screen. */
+  toast(target: Player | null, title: string, color: string = TEXT_COLORS.white, sub?: string) {
+    if (!target || target.kind !== 'remote') this.hud.toast(title, color, sub);
+    if (!target || target.kind === 'remote') this.send('toast', title, color, sub ?? '');
+  }
+
+  private camPan(x: number, y: number, ms: number) {
+    this.cameras.main.pan(x, y, ms, 'Sine.easeInOut');
+    this.send('cam', 'pan', x, y, ms);
+  }
+
+  private camFollow() {
+    this.cameras.main.startFollow(this.player, true, 0.14, 0.14);
+    this.send('cam', 'follow');
+  }
+
+  private camStop() {
+    this.cameras.main.stopFollow();
+    this.send('cam', 'stop');
+  }
+
+  /** Shared cutscene dialogue: both screens show the same line, either player can advance. */
+  private async story(lines: Line[]) {
+    if (this.mode !== 'host') { await this.hud.dialogue.play(lines); return; }
+    this.send('dlg', lines);
+    this.hud.dialogue.onLine = (i) => this.send('dlgLine', i);
+    await this.hud.dialogue.play(lines);
+    this.hud.dialogue.onLine = null;
+    this.send('dlgEnd');
+  }
+
+  private showBoss(name: string) {
+    this.hud.showBossBar(name);
+    this.send('boss', name);
+  }
+
+  private hideBoss() {
+    this.hud.hideBossBar();
+    this.send('bossHide');
+  }
+
+  private teleport(p: Player, x: number, y: number) {
+    this.fx.puff(p.x, p.y, 5, 0xc0a0ff);
+    p.setPosition(x, y);
+    p.vx = p.vy = 0;
+    this.fx.puff(x, y, 5, 0xc0a0ff);
+    if (p.kind === 'remote') {
+      p.tpSeq++;
+      p.remote = null;
+      this.send('tp', Math.round(x), Math.round(y), p.tpSeq);
+    }
+  }
+
+  /** Bring heroes who stayed outside into the room that just locked. */
+  private gather(room: Room, trigger: Player) {
+    for (const p of this.players) {
+      if (p === trigger || this.roomAt(p.x, p.y) === room) continue;
+      const dir = Math.sign(room.cx * TILE - trigger.x) || 1;
+      this.teleport(p, trigger.x + dir * 12, trigger.y);
+    }
+  }
+
+  private roomAt(x: number, y: number) {
+    const tx = Math.floor(x / TILE), ty = Math.floor(y / TILE);
+    return this.dungeon.rooms.find((r) => tx >= r.x0 && tx <= r.x1 && ty >= r.y0 && ty <= r.y1) ?? null;
+  }
+
+  /** Info about the other hero, for the HUD. */
+  partnerInfo(): PartnerInfo | null {
+    if (this.mode === 'host') {
+      const p = this.players[1];
+      if (!p) return null;
+      const r = p.run;
+      return { x: p.x, y: p.y, hp: r.hp, maxHp: r.maxHp, armor: r.armor, maxArmor: r.maxArmor, dead: p.dead, tex: p.tex };
+    }
+    if (this.mode === 'guest' && this.net) {
+      const [x, y, hp, maxHp, armor, maxArmor, down] = this.net.p1;
+      return { x, y, hp, maxHp, armor, maxArmor, dead: !!down, tex: 'hero' };
+    }
+    return null;
+  }
+
+  private netState(): NetState {
+    const p1 = this.players[0], p2 = this.players[1];
+    const flags = this.dungeon.rooms.map((r) => String.fromCharCode(48 + (r.discovered ? 1 : 0) + (r.visited ? 2 : 0) + (r.cleared ? 4 : 0))).join('');
+    const pr = this.p2Prompt;
+    const boss = this.bossTarget;
+    return {
+      c: this.cutscene ? 1 : 0,
+      r2: p2.run,
+      b2: [Math.round(p2.buffs.rage), Math.round(p2.buffs.haste), Math.round(p2.buffs.shield)],
+      i2: Math.round(Math.max(0, p2.invuln)),
+      sh: Math.round(Math.min(p2.sinceHit, 99999)),
+      d2: p2.dead ? 1 : 0,
+      p1: [Math.round(p1.x), Math.round(p1.y), p1.run.hp, p1.run.maxHp, p1.run.armor, p1.run.maxArmor, p1.dead ? 1 : 0],
+      boss: boss ? [Math.max(0, Math.round(boss.hp)), Math.round(boss.maxHp), boss.def.id] : 0,
+      rm: flags,
+      ar: this.activeRoom ? this.activeRoom.id : -1,
+      pr: pr ? [pr.label, pr.labelColor ?? TEXT_COLORS.white, Math.round(pr.x), Math.round(pr.y)] : 0,
+      en: this.liveEnemies().filter((e) => e.state !== 'spawn' && !(e instanceof DemonQueen && !e.engaged)).map((e) => [
+        Math.round(e.x), Math.round(e.y), Math.round((e.hp / e.maxHp) * 100), Math.round(14 * Math.max(1, e.baseScale)),
+        e.elite ? 1 : 0, !e.def.boss && e.hp < e.maxHp ? Math.round(e.y - e.displayHeight / 2 - 5) : 0,
+      ]),
+    };
+  }
+
+  // ------------------------------------------------------------------ guest side
+  private applySnapshot(snap: Snapshot) {
+    if (snap.s !== this.seed || !this.world || !this.scene.isActive()) return;
+    this.world.apply(snap);
+    if (this.world.missing && this.time.now > this.resyncAt) {
+      this.world.missing = false;
+      this.resyncAt = this.time.now + 1000;
+      Net.send('resync');
+    }
+    for (const ev of snap.ev) this.guestEvent(ev);
+    const g = snap.g as NetState | null;
+    if (!g) return;
+    this.net = g;
+    this.cutscene = !!g.c;
+    // our hero's numbers are decided by the host
+    const p = this.player;
+    const before = `${this.run.weapons.join()}|${this.run.slot}`;
+    Object.assign(this.run, g.r2);
+    if (`${this.run.weapons.join()}|${this.run.slot}` !== before) p.refreshWeapon();
+    [p.buffs.rage, p.buffs.haste, p.buffs.shield] = g.b2;
+    if (g.i2 > p.invuln + 120 || g.i2 === 0) p.invuln = g.i2;
+    p.sinceHit = g.sh;
+    if (g.d2 && !p.dead) p.die(false);
+    else if (!g.d2 && p.dead) p.revive();
+    this.bossTarget = g.boss ? ({ hp: g.boss[0], maxHp: g.boss[1], def: { id: g.boss[2] } } as unknown as Enemy) : null;
+    g.rm.split('').forEach((ch, i) => {
+      const r = this.dungeon.rooms[i];
+      if (!r) return;
+      const f = ch.charCodeAt(0) - 48;
+      r.discovered = !!(f & 1); r.visited = !!(f & 2); r.cleared = !!(f & 4);
+    });
+    if (g.ar !== this.lastActive) {
+      const old = this.dungeon.rooms[this.lastActive];
+      if (old) this.doorTiles(old, false);
+      const now = this.dungeon.rooms[g.ar];
+      if (now) this.doorTiles(now, true);
+      this.lastActive = g.ar;
+    }
+  }
+
+  private guestEvent(ev: unknown[]) {
+    const [type, ...a] = ev as [string, ...never[]];
+    const p = this.player;
+    const cam = this.cameras.main;
+    switch (type) {
+      case 'fx': this.fx.replay(a[0], a[1]); break;
+      case 'sfx': Audio.sfx(a[0] as SfxName); break;
+      case 'mus': Audio.playMusic(a[0] as TrackId | null); break;
+      case 'toast': this.hud.toast(a[0], a[1], a[2] || undefined); break;
+      case 'tp': p.setPosition(a[0], a[1]); p.vx = p.vy = 0; p.tpSeq = a[2]; break;
+      case 'hurt':
+        p.vx += a[0]; p.vy += a[1];
+        p.flashWhite();
+        if (a[2]) { this.fx.shake(0.008, 160); this.events.emit('player-hurt'); }
+        break;
+      case 'dlg':
+        this.remoteLines = a[0];
+        this.hud.dialogue.remoteAdvance = () => this.proxyAction('dlgAdv');
+        break;
+      case 'dlgLine': { const l = this.remoteLines[a[0]]; if (l) this.hud.dialogue.showRemote(l); break; }
+      case 'dlgEnd': this.hud.dialogue.hide(); this.hud.dialogue.remoteAdvance = null; break;
+      case 'boss': this.hud.showBossBar(a[0]); break;
+      case 'bossHide': this.hud.hideBossBar(); break;
+      case 'cam':
+        if (a[0] === 'pan') { cam.stopFollow(); cam.pan(a[1], a[2], a[3], 'Sine.easeInOut'); }
+        else if (a[0] === 'follow') cam.startFollow(p, true, 0.14, 0.14);
+        else if (a[0] === 'stop') cam.stopFollow();
+        else if (a[0] === 'zoom') cam.zoomTo(a[1], a[2], 'Sine.easeInOut');
+        else if (a[0] === 'fade') cam.fadeOut(a[1], a[2], a[3], a[4]);
+        break;
+      case 'portal':
+        this.tweens.add({ targets: p, scale: 0, angle: 360, alpha: 0, duration: 700 });
+        p.weaponSprite.setVisible(false);
+        break;
+    }
+  }
+
+  /** Guest: open/close a room's doors without sound (the host sends the sound). */
+  private doorTiles(room: Room, closed: boolean) {
+    for (const dd of room.doors) {
+      this.layer.putTileAt(closed ? T.DOOR : T.CORRIDOR, dd.x, dd.y);
+      if (closed) this.fx.puff(dd.x * TILE + 8, dd.y * TILE + 8, 2, 0xa0a0a0);
+    }
+  }
+
+  private guestUpdate(time: number, dt: number) {
+    const p = this.player;
+    p.update(time, dt);
+    this.world?.update();
+    this.sendTimer -= dt;
+    if (this.sendTimer <= 0) {
+      this.sendTimer = SEND_MS;
+      const st: RemoteState = {
+        x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10, vx: Math.round(p.vx), vy: Math.round(p.vy),
+        aim: Math.round(p.aim * 1000) / 1000, dash: p.dashTime > 0, reading: p.reading, seq: p.tpSeq,
+      };
+      Net.send('p2', st);
+    }
+    this.currentRoom = this.roomAt(p.x, p.y);
+    if (!p.dead) this.guestInteract();
+    else { this.prompt.setVisible(false); this.hud.setInteractAvailable(false); }
+  }
+
+  /** Guest: notes are read locally; everything else is asked of the host. */
+  private guestInteract() {
+    const p = this.player;
+    const locked = this.cutscene || p.reading || this.inputBlocked;
+    let note: Interactable | null = null;
+    let bd = 22;
+    for (const it of this.interactables) {
+      const d = dist(p.x, p.y, it.x, it.y);
+      if (it.enabled && d < bd) { bd = d; note = it; }
+    }
+    const pr = this.net?.pr;
+    const key = Input.usingTouch ? '' : '[E] ';
+    if (note && !locked) {
+      setTextAuto(this.prompt, `${key}${note.label}`, 8).setColor(TEXT_COLORS.white).setPosition(note.x, note.y - 10).setVisible(true);
+      if (Input.interact) note.onInteract(p);
+    } else if (pr && !locked) {
+      setTextAuto(this.prompt, `${key}${pr[0]}`, 8).setColor(String(pr[1])).setPosition(Number(pr[2]), Number(pr[3]) - 10).setVisible(true);
+      if (Input.interact) this.proxyAction('use');
+    } else this.prompt.setVisible(false);
+    this.hud.setInteractAvailable(!locked && (!!note || !!pr));
   }
 
   // =====================================================================
@@ -214,10 +650,20 @@ export class GameScene extends Phaser.Scene {
     this.events.once('shutdown', () => this.game.events.off('blur', this.onBlur, this));
   }
 
-  private onBlur() { if (!this.player?.dead && !this.ending) this.pauseGame(); }
+  // in co-op the world can't stop for one player, so switching tabs doesn't pause
+  private onBlur() { if (!this.coop && !this.player?.dead && !this.ending) this.pauseGame(); }
 
   pauseGame() {
-    if (this.ending || this.player.dead || !this.scene.isActive()) return;
+    if (this.ending || !this.scene.isActive()) return;
+    if (this.coop) {
+      // the partner keeps playing: just open the menu over a running world
+      if (this.scene.isActive('Pause')) return;
+      Input.reset();
+      this.inputBlocked = true;
+      this.scene.launch('Pause');
+      return;
+    }
+    if (this.player.dead) return;
     Input.reset();
     this.scene.pause();
     this.scene.launch('Pause');
@@ -270,16 +716,17 @@ export class GameScene extends Phaser.Scene {
       const lines = touch
         ? 'แตะจอฝั่งซ้ายเพื่อเดิน\nปุ่มขวา: โจมตี / แดช / สลับอาวุธ\nเล็งศัตรูที่ใกล้ที่สุดให้อัตโนมัติ'
         : 'WASD: เดิน   เมาส์: เล็ง\nคลิก: โจมตี   SPACE: แดช (หลบ)\nQ: สลับอาวุธ   E: ใช้ / เปิด / อ่าน';
-      this.add.text(sr.cx * TILE + 8, (sr.y1) * TILE, lines, { ...fontStyle(lines, 8), color: '#ffffff', align: 'center', lineSpacing: 2 })
+      const extra = this.coop ? '\nล้มแล้วให้คู่หูไปยืนข้าง ๆ เพื่อชุบชีวิต' : '';
+      this.add.text(sr.cx * TILE + 8, (sr.y1) * TILE, lines + extra, { ...fontStyle(lines, 8), color: '#ffffff', align: 'center', lineSpacing: 2 })
         .setOrigin(0.5, 1).setScale(0.5).setAlpha(0.55).setDepth(DEPTH.DECOR);
     }
 
-    // treasure chest
-    const owned = this.run.weapons;
+    // treasure chest (the host's world: the guest sees it replicated)
+    const owned = this.runs.flatMap((r) => r.weapons);
     let pool = CHEST_POOL[this.stageIndex].filter((w) => !owned.includes(w));
-    if (this.stageIndex === 2 && !owned.includes('legend')) pool = ['legend'];
+    if (this.stageIndex === 2 && !this.runs[0].weapons.includes('legend')) pool = ['legend'];
     const wid: WeaponId = pool.length ? this.rng.pick(pool) : this.rng.pick(CHEST_POOL[this.stageIndex]);
-    this.addChest(tr.cx * TILE + 8, tr.cy * TILE + 8, wid);
+    if (!this.isGuest) this.dynamic(() => this.addChest(tr.cx * TILE + 8, tr.cy * TILE + 8, wid));
 
     // throne room setup
     if (this.stage.boss === 'queen') {
@@ -290,8 +737,12 @@ export class GameScene extends Phaser.Scene {
         const g = this.add.image(c.x, c.y - 3, 'glow').setTint(0xffa040).setBlendMode(Phaser.BlendModes.ADD).setAlpha(0.35).setDepth(DEPTH.DECOR);
         this.tweens.add({ targets: g, alpha: 0.2, duration: 250, yoyo: true, repeat: -1 });
       }
-      this.queen = new DemonQueen(this, b.cx * TILE + 8, (b.y0 + 3) * TILE + 8, b);
-      this.addEnemy(this.queen);
+      if (!this.isGuest) {
+        this.dynamic(() => {
+          this.queen = new DemonQueen(this, b.cx * TILE + 8, (b.y0 + 3) * TILE + 8, b);
+          this.addEnemy(this.queen);
+        });
+      }
     }
   }
 
@@ -430,11 +881,19 @@ export class GameScene extends Phaser.Scene {
     const s = this.add.image(tx * TILE + 8, ty * TILE + 8, 'note').setDepth(DEPTH.DECOR + 1);
     this.tweens.add({ targets: s, y: s.y - 1, duration: 800, yoyo: true, repeat: -1 });
     const it: Interactable = {
-      x: s.x, y: s.y, label: 'อ่าน', sprite: s, enabled: true,
-      onInteract: async () => {
-        this.cutscene = true;
-        await this.hud.dialogue.play([{ who: 'sign', text: msg }]);
-        this.cutscene = false;
+      x: s.x, y: s.y, label: 'อ่าน', sprite: s, enabled: true, note: true,
+      onInteract: async (p) => {
+        const lines: Line[] = [{ who: 'sign', text: msg }];
+        if (!this.coop) {
+          this.cutscene = true;
+          await this.hud.dialogue.play(lines);
+          this.cutscene = false;
+          return;
+        }
+        // co-op: only the reader stops (and can't be hurt while reading)
+        p.reading = true;
+        await this.hud.dialogue.play(lines);
+        p.reading = false;
       },
     };
     this.interactables.push(it);
@@ -464,18 +923,18 @@ export class GameScene extends Phaser.Scene {
     this.tweens.add({ targets: [s], y: y - 3, duration: 700, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
     const it: Interactable = {
       x, y, label: def.name, labelColor: RARITY_COLOR[def.rarity], sprite: s, extra: [glow], enabled: true,
-      onInteract: () => {
-        const r = this.run;
+      onInteract: (p) => {
+        const r = p.run;
         const emptySlot = r.weapons.findIndex((w) => !w);
         let dropped: WeaponId | null = null;
         if (emptySlot >= 0) { r.weapons[emptySlot] = weapon; r.slot = emptySlot; }
         else { dropped = r.weapons[r.slot]; r.weapons[r.slot] = weapon; }
         this.removeInteractable(it);
-        this.player.refreshWeapon();
+        p.refreshWeapon();
         Audio.sfx('pickup');
-        this.hud.toast(`${def.name}!`, RARITY_COLOR[def.rarity], def.desc);
+        this.toast(p, `${def.name}!`, RARITY_COLOR[def.rarity], def.desc);
         this.events.emit('weapon-changed');
-        if (dropped) this.addWeaponDrop(this.player.x, this.player.y + 8, dropped);
+        if (dropped) this.addWeaponDrop(p.x, p.y + 8, dropped);
       },
     };
     this.interactables.push(it);
@@ -495,7 +954,7 @@ export class GameScene extends Phaser.Scene {
     this.tweens.add({ targets: s, angle: 360, duration: 3000, repeat: -1 });
     Audio.sfx('portal');
     const it: Interactable = {
-      x, y, label: 'ไปด่านต่อไป', labelColor: TEXT_COLORS.purple, sprite: s, extra: [glow], enabled: true,
+      x, y, label: this.coop ? 'ไปด่านต่อไป (ทั้งคู่)' : 'ไปด่านต่อไป', labelColor: TEXT_COLORS.purple, sprite: s, extra: [glow], enabled: true,
       onInteract: () => {
         it.enabled = false;
         this.goNextStage();
@@ -517,7 +976,6 @@ export class GameScene extends Phaser.Scene {
   }
 
   private updatePickups(dt: number) {
-    const p = this.player;
     for (const pk of [...this.pickups]) {
       pk.t += dt;
       const bob = Math.sin(pk.t / 220) * 1.5;
@@ -526,14 +984,18 @@ export class GameScene extends Phaser.Scene {
       pk.glow.setPosition(pk.sprite.x, pk.sprite.y - bob).setAlpha(0.4 + Math.sin(pk.t / 180) * 0.15);
       pk.shadow.setPosition(pk.sprite.x, pk.sprite.y + 6).setScale(0.7 - bob * 0.04, 0.7);
       if (pk.t < 400) continue;
-      const d = dist(p.x, p.y, pk.sprite.x, pk.sprite.y);
-      const wantsHeart = pk.kind !== 'heart' || p.run.hp < p.run.maxHp;
-      if (!wantsHeart) continue;
-      if (d < 44) {
-        const a = Math.atan2(p.y - pk.sprite.y, p.x - pk.sprite.x);
-        const sp = (dt / 1000) * (60 + (44 - d) * 6);
-        pk.sprite.x += Math.cos(a) * sp; pk.sprite.y += Math.sin(a) * sp;
+      // the nearest hero who wants it (hearts only go to the hurt)
+      let p: Player | null = null;
+      let d = 44;
+      for (const o of this.players) {
+        if (!o.alive || (pk.kind === 'heart' && o.run.hp >= o.run.maxHp)) continue;
+        const od = dist(o.x, o.y, pk.sprite.x, pk.sprite.y);
+        if (od < d) { d = od; p = o; }
       }
+      if (!p) continue;
+      const a = Math.atan2(p.y - pk.sprite.y, p.x - pk.sprite.x);
+      const sp = (dt / 1000) * (60 + (44 - d) * 6);
+      pk.sprite.x += Math.cos(a) * sp; pk.sprite.y += Math.sin(a) * sp;
       if (d < 10) {
         if (pk.kind === 'heart') { p.heal(2); Audio.sfx('heal'); }
         else {
@@ -541,7 +1003,7 @@ export class GameScene extends Phaser.Scene {
           else p.buffs[pk.kind] = 10000;
           Audio.sfx('buff');
           const names = { rage: ['คลั่ง!', 'ดาเมจ x1.6'], haste: ['เร่งความเร็ว!', 'เร็วขึ้นทุกอย่าง'], shield: ['โล่!', 'กันการโจมตีได้ 1 ครั้ง'] } as const;
-          this.hud.toast(names[pk.kind][0], pk.kind === 'rage' ? TEXT_COLORS.red : pk.kind === 'haste' ? TEXT_COLORS.blue : TEXT_COLORS.gold, names[pk.kind][1]);
+          this.toast(p, names[pk.kind][0], pk.kind === 'rage' ? TEXT_COLORS.red : pk.kind === 'haste' ? TEXT_COLORS.blue : TEXT_COLORS.gold, names[pk.kind][1]);
           this.fx.ringPulse(p.x, p.y, 0xffffff, 0.8);
         }
         pk.sprite.destroy(); pk.glow.destroy(); pk.shadow.destroy();
@@ -550,22 +1012,77 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  private updateInteract() {
-    const p = this.player;
+  private bestInteractable(p: Player, skipNotes: boolean) {
     let best: Interactable | null = null;
     let bd = 22;
     for (const it of this.interactables) {
-      if (!it.enabled) continue;
+      if (!it.enabled || (skipNotes && it.note)) continue;
       const d = dist(p.x, p.y, it.x, it.y);
       if (d < bd) { bd = d; best = it; }
     }
-    this.hud.setInteractAvailable(!!best && !this.cutscene);
-    if (best && !this.cutscene) {
+    return best;
+  }
+
+  private updateInteract() {
+    const p = this.player;
+    const locked = this.cutscene || p.reading || this.inputBlocked || !p.alive;
+    const best = locked ? null : this.bestInteractable(p, false);
+    this.hud.setInteractAvailable(!!best);
+    if (best) {
       const key = Input.usingTouch ? '' : '[E] ';
       setTextAuto(this.prompt, `${key}${best.label}`, 8).setColor(best.labelColor ?? TEXT_COLORS.white)
         .setPosition(best.x, best.y - 10).setVisible(true);
-      if (Input.interact) best.onInteract();
+      if (Input.interact) best.onInteract(p);
     } else this.prompt.setVisible(false);
+
+    // the guest's hero (notes are handled on the guest's screen)
+    const p2 = this.players[1];
+    if (this.mode === 'host' && p2) {
+      const b2 = p2.alive && !this.cutscene && !p2.reading ? this.bestInteractable(p2, true) : null;
+      this.p2Prompt = b2;
+      if (this.p2Use && b2?.enabled) b2.onInteract(p2);
+    }
+    this.p2Use = false;
+  }
+
+  // =====================================================================
+  // CO-OP: DOWN & REVIVE
+  // =====================================================================
+  private markDown(p: Player) {
+    if (this.downMarks.has(p)) return;
+    const ring = this.add.image(p.x, p.y, 'ring').setTint(0x7ee07a).setDepth(DEPTH.FX).setScale(0.2).setAlpha(0.8).setBlendMode(Phaser.BlendModes.ADD);
+    const heart = this.add.image(p.x, p.y - 16, 'heart').setDepth(DEPTH.TEXT - 2);
+    this.tweens.add({ targets: heart, y: p.y - 19, duration: 500, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
+    this.downMarks.set(p, { heart, ring, t: 0 });
+  }
+
+  private revivePlayer(p: Player, hp: number) {
+    const m = this.downMarks.get(p);
+    m?.heart.destroy(); m?.ring.destroy();
+    this.downMarks.delete(p);
+    p.revive(hp);
+    this.fx.heartBurst(p.x, p.y - 4, 14);
+    this.fx.ringPulse(p.x, p.y, 0x7ee07a, 1.2);
+    Audio.sfx('heal');
+  }
+
+  private updateRevive(dt: number) {
+    for (const [p, m] of this.downMarks) {
+      const helper = this.players.find((o) => o !== p && o.alive && dist(o.x, o.y, p.x, p.y) < 24);
+      m.t = helper ? m.t + dt : Math.max(0, m.t - dt * 2);
+      const k = m.t / REVIVE_MS;
+      m.ring.setPosition(p.x, p.y + 2).setScale(0.25 + k * 0.5).setAlpha(helper ? 0.9 : 0.35);
+      m.heart.x = p.x;
+      if (k >= 1) {
+        this.revivePlayer(p, Math.ceil(p.run.maxHp / 2));
+        this.toast(null, 'ชุบชีวิตสำเร็จ!', TEXT_COLORS.green, 'รักกันต้องช่วยกัน');
+      }
+    }
+  }
+
+  /** Clearing a room gets fallen heroes back up. */
+  private reviveAll() {
+    for (const p of [...this.downMarks.keys()]) this.revivePlayer(p, 2);
   }
 
   // =====================================================================
@@ -583,6 +1100,30 @@ export class GameScene extends Phaser.Scene {
       if (e instanceof DemonQueen && !e.engaged) continue;
       const d = dist(x, y, e.x, e.y);
       if (d < bd) { bd = d; best = e; }
+    }
+    return best;
+  }
+
+  /** Auto-aim target for touch controls (the guest only knows enemy positions from the host). */
+  aimTarget(x: number, y: number, range: number): { x: number; y: number } | null {
+    if (!this.isGuest) return this.nearestEnemy(x, y, range);
+    let best: { x: number; y: number } | null = null;
+    let bd = range;
+    for (const e of this.net?.en ?? []) {
+      const d = dist(x, y, e[0], e[1]);
+      if (d < bd) { bd = d; best = { x: e[0], y: e[1] }; }
+    }
+    return best;
+  }
+
+  /** The hero an enemy goes after: the nearest one standing (readers are a last resort). */
+  targetFor(e: { x: number; y: number }): Player | null {
+    let best: Player | null = null;
+    let bd = Infinity;
+    for (const p of this.players) {
+      if (!p.alive) continue;
+      const d = dist(e.x, e.y, p.x, p.y) + (p.reading ? 400 : 0);
+      if (d < bd) { bd = d; best = p; }
     }
     return best;
   }
@@ -626,10 +1167,10 @@ export class GameScene extends Phaser.Scene {
     else b.kill();
   }
 
-  private bulletHitPlayer(b: Bullet) {
-    if (!b.active || this.player.dead) return;
-    if (this.player.dashTime > 0 || this.player.invuln > 0 || this.cutscene) return;
-    this.player.hurt(b.damage, b.x, b.y);
+  private bulletHitPlayer(p: Player, b: Bullet) {
+    if (!b.active || p.dead) return;
+    if (p.dashTime > 0 || p.invuln > 0 || this.cutscene || p.reading) return;
+    p.hurt(b.damage, b.x, b.y);
     this.fx.burst(b.x, b.y, 0xff6080, 6);
     b.kill();
   }
@@ -660,7 +1201,7 @@ export class GameScene extends Phaser.Scene {
       this.fx.ringPulse(x, y, color, sc * 1.1, 300);
       this.fx.shake(0.004, 100);
       Audio.sfx('explode', 90);
-      if (!this.player.dead && dist(x, y, this.player.x, this.player.y) < r + 3) this.player.hurt(dmg, x, y);
+      for (const p of this.players) if (p.alive && dist(x, y, p.x, p.y) < r + 3) p.hurt(dmg, x, y);
     });
   }
 
@@ -676,7 +1217,7 @@ export class GameScene extends Phaser.Scene {
       this.fx.shake(0.006, activeMs);
       const ev = this.time.addEvent({
         delay: 30, repeat: Math.floor(activeMs / 30), callback: () => {
-          if (!this.player.dead && pointToRay(this.player.x, this.player.y, x, y, angle, len) < width / 2 + 2) this.player.hurt(dmg, x, y);
+          for (const p of this.players) if (p.alive && pointToRay(p.x, p.y, x, y, angle, len) < width / 2 + 2) p.hurt(dmg, x, y);
         },
       });
       this.tweens.add({ targets: [outer, core], scaleY: 0, alpha: 0, delay: activeMs * 0.7, duration: activeMs * 0.3, onComplete: () => { outer.destroy(); core.destroy(); ev.remove(); } });
@@ -700,7 +1241,7 @@ export class GameScene extends Phaser.Scene {
     this.time.delayedCall(700, () => {
       circle.destroy();
       this.pendingSpawns--;
-      if (this.ending || this.player.dead) return;
+      if (this.ending || !this.anyAlive) return;
       if (this.time.now < this.cheatUntil) return; // cancelled by the secret kill-all
       const e = new Enemy(this, x, y, ENEMIES[id], { elite, minion });
       this.addEnemy(e);
@@ -718,7 +1259,7 @@ export class GameScene extends Phaser.Scene {
       if (tile === T.BLOCK || tile === T.BLOCK_FACE) continue;
       if (t[y + 1]?.[x] === T.BLOCK) continue;
       const wx = x * TILE + 8, wy = y * TILE + 8;
-      if (dist(wx, wy, this.player.x, this.player.y) < minDist) continue;
+      if (this.players.some((p) => p.alive && dist(wx, wy, p.x, p.y) < minDist)) continue;
       return { x: wx, y: wy };
     }
     return { x: r.cx * TILE + 8, y: r.cy * TILE + 8 };
@@ -736,26 +1277,26 @@ export class GameScene extends Phaser.Scene {
   }
 
   private updateRooms() {
-    const p = this.player;
-    const tx = Math.floor(p.x / TILE), ty = Math.floor(p.y / TILE);
-    const room = this.dungeon.rooms.find((r) => tx >= r.x0 && tx <= r.x1 && ty >= r.y0 && ty <= r.y1) ?? null;
-    if (room !== this.currentRoom) {
-      this.currentRoom = room;
-      if (room) {
+    for (const p of this.players) {
+      const tx = Math.floor(p.x / TILE), ty = Math.floor(p.y / TILE);
+      const room = this.roomAt(p.x, p.y);
+      if (room && !room.visited) {
         room.visited = true; room.discovered = true;
         room.links.forEach((id) => (this.dungeon.rooms[id].discovered = true));
       }
+      if (p === this.player) this.currentRoom = room;
+      if (!p.alive || !room || room.cleared || this.activeRoom) continue;
+      const inside = tx >= room.x0 + 1 && tx <= room.x1 - 1 && ty >= room.y0 + 1 && ty <= room.y1 - 1;
+      if (!inside) continue;
+      if (room.type === 'combat') this.startCombatRoom(room, p);
+      else if (room.type === 'boss') this.startBossRoom(room, p);
     }
-    if (!room || room.cleared || this.activeRoom) return;
-    const inside = tx >= room.x0 + 1 && tx <= room.x1 - 1 && ty >= room.y0 + 1 && ty <= room.y1 - 1;
-    if (!inside) return;
-    if (room.type === 'combat') this.startCombatRoom(room);
-    else if (room.type === 'boss') this.startBossRoom(room);
   }
 
-  private startCombatRoom(room: Room) {
+  private startCombatRoom(room: Room, trigger: Player) {
     this.activeRoom = room;
     this.roomOrder++;
+    this.gather(room, trigger);
     this.setDoors(room, true);
     this.wavesLeft = this.rng.int(this.stage.waves[0], this.stage.waves[1]);
     this.waveIndex = 0;
@@ -788,7 +1329,7 @@ export class GameScene extends Phaser.Scene {
 
   /** Secret owner-only cheat: instantly defeat every monster (and skip the rest of the room's waves). */
   cheatKillAll() {
-    if (!Cheat.enabled || this.ending || this.player.dead || this.cutscene) return;
+    if (!Cheat.enabled || this.isGuest || this.ending || !this.anyAlive || this.cutscene) return;
     this.wavesLeft = 0;
     this.cheatUntil = this.time.now + 900;
     let n = 0;
@@ -800,7 +1341,7 @@ export class GameScene extends Phaser.Scene {
     this.time.delayedCall(50, () => this.clearEnemyBullets());
     this.fx.flash(250, 255, 240, 200);
     this.fx.shake(0.01, 250);
-    if (n) this.hud.toast('พลังลับ!', TEXT_COLORS.gold);
+    if (n) this.toast(null, 'พลังลับ!', TEXT_COLORS.gold);
   }
 
   private updateWaves(dt: number) {
@@ -820,41 +1361,45 @@ export class GameScene extends Phaser.Scene {
     this.activeRoom = null;
     this.setDoors(room, false);
     Audio.sfx('clear');
-    this.hud.toast('เคลียร์ห้องแล้ว!', TEXT_COLORS.green);
-    const cx = this.player.x, cy = this.player.y;
+    this.toast(null, 'เคลียร์ห้องแล้ว!', TEXT_COLORS.green);
+    this.reviveAll();
+    const lead = this.players.find((p) => p.alive) ?? this.player;
+    const cx = lead.x, cy = lead.y;
     if (Math.random() < 0.4) this.spawnPickup(cx, cy - 20, 'heart');
     if (Math.random() < 0.18) this.spawnPickup(cx + 16, cy - 20, this.rng.pick(['rage', 'haste', 'shield'] as const));
+    // two heroes: a second heart now and then
+    if (this.players.length > 1 && Math.random() < 0.3) this.spawnPickup(cx - 16, cy - 20, 'heart');
   }
 
-  private async startBossRoom(room: Room) {
-    Progress.bossCheckpoint(this.run);
+  private async startBossRoom(room: Room, trigger: Player) {
+    if (this.mode === 'host') Coop.bossCheckpoint(this.runs);
+    else Progress.bossCheckpoint(this.run);
     this.activeRoom = room;
+    this.gather(room, trigger);
     this.setDoors(room, true);
     this.cutscene = true;
-    this.player.setVelocity(0, 0);
-    this.player.vx = this.player.vy = 0;
+    for (const p of this.players) { p.setVelocity(0, 0); p.vx = p.vy = 0; }
     const bx = room.cx * TILE + 8, by = (room.cy - 2) * TILE + 8;
-    const cam = this.cameras.main;
-    cam.stopFollow();
+    this.camStop();
 
     if (this.stage.boss === 'queen' && this.queen) {
       Audio.playMusic('tense');
-      cam.pan(this.queen.x, this.queen.y + 30, 1200, 'Sine.easeInOut');
+      this.camPan(this.queen.x, this.queen.y + 30, 1200);
       await wait(this, 1300);
-      await this.hud.dialogue.play(QUEEN_PREFIGHT);
-      cam.pan(this.player.x, this.player.y, 600, 'Sine.easeInOut');
+      await this.story(QUEEN_PREFIGHT);
+      this.camPan(this.player.x, this.player.y, 600);
       await wait(this, 650);
-      cam.startFollow(this.player, true, 0.14, 0.14);
+      this.camFollow();
       this.cutscene = false;
       this.bossTarget = this.queen;
       this.queen.activate();
       Audio.playMusic('boss');
-      this.hud.showBossBar(this.queen.def.name);
+      this.showBoss(this.queen.def.name);
       return;
     }
 
     const id = this.stage.boss as EnemyId;
-    cam.pan(bx, by, 900, 'Sine.easeInOut');
+    this.camPan(bx, by, 900);
     await wait(this, 500);
     const boss = new Enemy(this, bx, by, ENEMIES[id]);
     this.addEnemy(boss);
@@ -868,36 +1413,37 @@ export class GameScene extends Phaser.Scene {
     Audio.sfx('roar');
     this.fx.shake(0.01, 400);
     await wait(this, 700);
-    await this.hud.dialogue.play(BOSS_INTRO[id]);
-    cam.pan(this.player.x, this.player.y, 500, 'Sine.easeInOut');
+    await this.story(BOSS_INTRO[id]);
+    this.camPan(this.player.x, this.player.y, 500);
     await wait(this, 550);
-    cam.startFollow(this.player, true, 0.14, 0.14);
+    this.camFollow();
     this.cutscene = false;
     this.bossTarget = boss;
     Audio.playMusic('boss');
-    this.hud.showBossBar(boss.def.name);
+    this.showBoss(boss.def.name);
   }
 
   async queenPhaseDialogue(phase: number) {
     this.cutscene = true;
     await wait(this, 500);
-    await this.hud.dialogue.play(phase === 1 ? QUEEN_PHASE2 : QUEEN_PHASE3);
+    await this.story(phase === 1 ? QUEEN_PHASE2 : QUEEN_PHASE3);
     this.cutscene = false;
     // a little mercy between phases
     const r = this.dungeon.boss;
     this.spawnPickup((r.x0 + 3) * TILE, (r.y1 - 2) * TILE, 'heart');
     this.spawnPickup((r.x1 - 2) * TILE, (r.y1 - 2) * TILE, phase === 2 ? 'shield' : 'heart');
+    if (this.players.length > 1) this.reviveAll();
   }
 
   // =====================================================================
   // EVENTS
   // =====================================================================
   onEnemyKilled(e: Enemy) {
-    this.run.kills++;
-    if (Math.random() < this.run.lifesteal) this.player.heal(1);
+    this.runs[0].kills++;
+    for (const p of this.players) if (p.alive && Math.random() < p.run.lifesteal) p.heal(1);
     if (e.def.boss && e.def.id !== 'queen') {
       this.bossTarget = null;
-      this.hud.hideBossBar();
+      this.hideBoss();
       this.fx.shake(0.015, 600);
       this.fx.flash(300);
       for (const m of this.liveEnemies()) if (m !== this.queen) m.die();
@@ -909,9 +1455,13 @@ export class GameScene extends Phaser.Scene {
         this.setDoors(room, false);
         Audio.playMusic(this.stage.music);
         Audio.sfx('clear');
-        this.hud.toast('ปราบบอสสำเร็จ!', TEXT_COLORS.gold);
-        const pool = CHEST_POOL[this.stageIndex].filter((w) => !this.run.weapons.includes(w));
+        this.toast(null, 'ปราบบอสสำเร็จ!', TEXT_COLORS.gold);
+        this.reviveAll();
+        const owned = this.runs.flatMap((r) => r.weapons);
+        const pool = CHEST_POOL[this.stageIndex].filter((w) => !owned.includes(w));
         this.addChest(room.cx * TILE - 24, room.cy * TILE + 8, pool.length ? this.rng.pick(pool) : 'crossbow');
+        // co-op: a chest for each hero
+        if (this.players.length > 1) this.addChest(room.cx * TILE - 24, room.cy * TILE + 40, this.rng.pick(CHEST_POOL[this.stageIndex]));
         this.spawnPickup(room.cx * TILE + 40, room.cy * TILE + 8, 'heart');
         this.spawnPickup(room.cx * TILE + 40, room.cy * TILE + 8, 'heart');
         this.addPortal(room.cx * TILE + 8, (room.cy - 3) * TILE + 8);
@@ -924,17 +1474,28 @@ export class GameScene extends Phaser.Scene {
     else if (Math.random() < (e.elite ? 0.35 : 0.03)) this.spawnPickup(e.x, e.y, this.rng.pick(['rage', 'haste', 'shield'] as const));
   }
 
-  onPlayerDeath() {
-    this.run.deaths++;
+  onPlayerDeath(p: Player) {
+    if (this.players.length > 1 && this.anyAlive) {
+      // co-op: down, not out
+      this.markDown(p);
+      const other = this.players.find((o) => o !== p)!;
+      this.toast(p, 'คุณล้มแล้ว!', TEXT_COLORS.red, 'รอคู่หูมายืนข้าง ๆ เพื่อชุบชีวิต');
+      this.toast(other, 'คู่หูล้มแล้ว!', TEXT_COLORS.pink, 'ไปยืนข้าง ๆ เพื่อชุบชีวิต (หรือเคลียร์ห้อง)');
+      return;
+    }
+    for (const r of this.runs) r.deaths++;
     Progress.data.totalDeaths++;
     Progress.save();
-    this.cameras.main.stopFollow();
+    this.camStop();
     this.cameras.main.zoomTo(WORLD_ZOOM * 1.4, 1200, 'Sine.easeInOut');
+    this.send('cam', 'zoom', WORLD_ZOOM * 1.4, 1200);
     Audio.playMusic(null);
     Audio.sfx('gameover');
+    const atBoss = this.activeRoom?.type === 'boss';
     this.time.delayedCall(1800, () => {
+      if (this.mode === 'host') { Coop.gameOver(this.runs, atBoss); return; }
       this.scene.stop('HUD');
-      this.scene.start('GameOver', { run: this.run, atBoss: this.activeRoom?.type === 'boss' });
+      this.scene.start('GameOver', { run: this.run, atBoss });
     });
   }
 
@@ -943,23 +1504,26 @@ export class GameScene extends Phaser.Scene {
     this.ending = true;
     this.cutscene = true;
     this.bossTarget = null;
-    this.hud.hideBossBar();
+    this.hideBoss();
     this.clearEnemyBullets();
     for (const m of this.liveEnemies()) if (m !== q) m.die();
     Audio.playMusic(null);
     Audio.sfx('explode');
     this.fx.flash(600, 255, 220, 240);
     this.fx.shake(0.02, 900);
-    this.cameras.main.stopFollow();
-    this.cameras.main.pan(q.x, q.y + 10, 1200, 'Sine.easeInOut');
+    this.camStop();
+    this.camPan(q.x, q.y + 10, 1200);
     this.cameras.main.zoomTo(WORLD_ZOOM * 1.3, 1600, 'Sine.easeInOut');
+    this.send('cam', 'zoom', WORLD_ZOOM * 1.3, 1600);
     this.tweens.add({ targets: q, scaleY: q.baseScale * 0.85, duration: 600, delay: 500 });
     q.setTexture('queen_cry');
     Progress.data.clears++;
     Progress.save();
     await wait(this, 2200);
     this.cameras.main.fadeOut(1200, 0, 0, 0);
+    this.send('cam', 'fade', 1200, 0, 0, 0);
     await wait(this, 1300);
+    if (this.mode === 'host') { Coop.ending(this.runs, this.players.map((p) => p.weapon.id)); return; }
     this.scene.stop('HUD');
     this.scene.start('Ending', { run: this.run, weapon: this.player.weapon.id });
   }
@@ -967,12 +1531,22 @@ export class GameScene extends Phaser.Scene {
   private goNextStage() {
     this.cutscene = true;
     Audio.sfx('portal');
-    this.tweens.add({ targets: this.player, scale: 0, angle: 360, alpha: 0, duration: 700 });
-    this.player.weaponSprite.setVisible(false);
+    for (const p of this.players) {
+      if (p.kind === 'remote') continue; // the guest animates its own hero
+      this.tweens.add({ targets: p, scale: 0, angle: 360, alpha: 0, duration: 700 });
+      p.weaponSprite.setVisible(false);
+    }
+    this.send('portal');
     this.cameras.main.fadeOut(800, 20, 0, 40);
+    this.send('cam', 'fade', 800, 20, 0, 40);
     this.time.delayedCall(850, () => {
+      this.flushSnapshot();
+      if (this.mode === 'host') {
+        Coop.perk2 = null;
+        Net.send('upg');
+      }
       this.scene.pause();
-      this.scene.launch('Upgrade', { run: this.run });
+      this.scene.launch('Upgrade', { run: this.runs[0], run2: this.runs[1] });
     });
   }
 
@@ -987,6 +1561,11 @@ export class GameScene extends Phaser.Scene {
   // =====================================================================
   // UPDATE
   // =====================================================================
+  private flushSnapshot() {
+    if (this.mode !== 'host' || !this.mirror || !this.guestReady || !this.players[1]) return;
+    Net.send('snap', this.mirror.snapshot(this.seed, this.netState()));
+  }
+
   update(time: number, dt: number) {
     if (dt > 100) dt = 100;
     // keyboard movement
@@ -994,14 +1573,22 @@ export class GameScene extends Phaser.Scene {
     Input.moveX = (k.D.isDown || k.RIGHT.isDown ? 1 : 0) - (k.A.isDown || k.LEFT.isDown ? 1 : 0);
     Input.moveY = (k.S.isDown || k.DOWN.isDown ? 1 : 0) - (k.W.isDown || k.UP.isDown ? 1 : 0);
     Input.attack = !Input.usingTouch && this.input.activePointer.leftButtonDown() && !this.hud?.pointerOverUI;
+    if (this.coop) this.inputBlocked = this.scene.isActive('Pause');
 
-    if (!this.cutscene && !this.player.dead) this.run.timeMs += dt;
-    this.player.update(time, dt);
-    if (!this.player.dead) {
-      this.updateRooms();
-      this.updateWaves(dt);
-      this.updatePickups(dt);
-      this.updateInteract();
+    if (this.isGuest) this.guestUpdate(time, dt);
+    else {
+      if (!this.cutscene && this.anyAlive) this.runs[0].timeMs += dt;
+      if (this.runs[1]) { this.runs[1].timeMs = this.runs[0].timeMs; this.runs[1].kills = this.runs[0].kills; }
+      for (const p of [...this.players]) p.update(time, dt);
+      if (this.anyAlive) {
+        this.updateRooms();
+        this.updateWaves(dt);
+        this.updatePickups(dt);
+        this.updateInteract();
+        this.updateRevive(dt);
+      }
+      this.snapTimer -= dt;
+      if (this.snapTimer <= 0) { this.snapTimer = SNAP_MS; this.flushSnapshot(); }
     }
     this.drawHpBars();
     // parallax: the void scrolls slower than the floor so it feels far below
@@ -1023,11 +1610,19 @@ export class GameScene extends Phaser.Scene {
   private drawHpBars() {
     const g = this.hpBars;
     g.clear();
+    const bar = (cx: number, y: number, w: number, frac: number, elite: boolean) => {
+      const x = cx - w / 2;
+      g.fillStyle(0x000000, 0.7).fillRect(x - 1, y - 1, w + 2, 4);
+      g.fillStyle(elite ? 0xff3050 : 0xe04848, 1).fillRect(x, y, w * frac, 2);
+    };
+    if (this.isGuest) {
+      for (const e of this.net?.en ?? []) if (e[5]) bar(e[0], e[5], e[3], e[2] / 100, !!e[4]);
+      return;
+    }
     for (const e of this.liveEnemies()) {
       if (e.def.boss || e.hp >= e.maxHp || e.state === 'spawn') continue;
-      const w = 14 * Math.max(1, e.baseScale), x = e.x - w / 2, y = e.y - e.displayHeight / 2 - 5;
-      g.fillStyle(0x000000, 0.7).fillRect(x - 1, y - 1, w + 2, 4);
-      g.fillStyle(e.elite ? 0xff3050 : 0xe04848, 1).fillRect(x, y, w * (e.hp / e.maxHp), 2);
+      const w = 14 * Math.max(1, e.baseScale);
+      bar(e.x, e.y - e.displayHeight / 2 - 5, w, e.hp / e.maxHp, e.elite);
     }
   }
 }

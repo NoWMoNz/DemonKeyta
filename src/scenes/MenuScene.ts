@@ -6,6 +6,8 @@ import { Progress, newRun } from '../systems/ProgressionSystem';
 import { STAGES } from '../data/stages';
 import { MADE_BY } from '../data/story';
 import { Cheat } from '../systems/Cheat';
+import { Coop } from '../net/Coop';
+import { Net } from '../net/Net';
 
 /** menu_bg is drawn at 320x180 and stretched to the screen: convert its coordinates. */
 const BX = (x: number) => (x / 320) * GAME_W;
@@ -22,9 +24,17 @@ export class MenuScene extends Phaser.Scene {
   private pointer!: Phaser.GameObjects.Image;
   private revealed = false;
 
+  private msg = '';
+  /** an invite link (?room=CODE) is only followed once */
+  private static inviteUsed = false;
+
   constructor() { super('Menu'); }
 
+  init(data: { msg?: string }) { this.msg = data?.msg ?? ''; }
+
   create() {
+    // back at the menu: any online session is over
+    if (Coop.active || Net.role) Coop.end();
     this.credits = null;
     this.revealed = false;
     this.queenEyes = [];
@@ -219,10 +229,11 @@ export class MenuScene extends Phaser.Scene {
     const entries: [string, () => void, number?][] = [];
     if (snap) entries.push([`เล่นต่อ: ${STAGES[snap.stage].name}`, () => this.startRun(true), 0x3a2050]);
     entries.push(['เริ่มเกมใหม่', () => this.startRun(false)]);
+    entries.push(['เล่นออนไลน์ 2 คน', () => this.scene.start('Lobby'), 0x50204a]);
     entries.push(['ตั้งค่า', () => this.scene.launch('Settings')]);
     entries.push(['เครดิต', () => this.showCredits()]);
 
-    const startY = snap ? 170 : 184;
+    const startY = snap ? 160 : 174;
     const buttons: Button[] = [];
     this.pointer = this.add.image(0, 0, 'w_sword').setScale(1.5).setDepth(36).setVisible(false);
     entries.forEach(([label, fn, color], i) => {
@@ -240,6 +251,21 @@ export class MenuScene extends Phaser.Scene {
       }
     });
     keyboardMenu(this, buttons);
+
+    if (this.msg) {
+      const g = this.add.graphics().setDepth(60);
+      drawPanel(g, GAME_W / 2 - 150, 120, 300, 30, 0x2a0a18, 0xe04848, 0.95);
+      const t = text(this, GAME_W / 2, 135, this.msg, 8, TEXT_COLORS.white).setOrigin(0.5).setDepth(61);
+      this.time.delayedCall(4000, () => this.tweens.add({ targets: [g, t], alpha: 0, duration: 500 }));
+      this.msg = '';
+    }
+
+    // opened from an invite link: go straight to joining that room
+    const invite = new URLSearchParams(location.search).get('room');
+    if (invite && !MenuScene.inviteUsed) {
+      MenuScene.inviteUsed = true;
+      this.time.delayedCall(instant ? 0 : 500, () => this.scene.start('Lobby', { join: invite }));
+    }
 
     // achievement badge (top-left)
     if (Progress.data.achievements.includes('third_wheel')) {

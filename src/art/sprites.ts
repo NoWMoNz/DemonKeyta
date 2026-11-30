@@ -10,6 +10,12 @@ const HERO_PAL: Palette = {
   b: '#3a6bd6', B: '#6f9cf0', c: '#24418f', r: '#e04848', R: '#ff8a8a', y: '#f0c040', l: '#4a3428', x: '#1a1326',
 };
 
+const HERO2_PAL: Palette = {
+  ...HERO_PAL,
+  m: '#c8b0c8', M: '#f4e8f4', d: '#806880',
+  b: '#c8408e', B: '#f07ac0', c: '#7a1c58', r: '#f0c040', R: '#fff2a8', y: '#7ae0d0',
+};
+
 const HERO_TOP = [
   '................',
   '......rRr.......',
@@ -217,6 +223,23 @@ export function buildCharacterTextures(scene: Phaser.Scene) {
   const heroSrc = scene.textures.get('hero_idle0').getSourceImage() as HTMLCanvasElement;
   makeCanvas(scene, 'hero_face', 12, 11, (c) => c.drawImage(heroSrc, 2, 1, 12, 11, 0, 0, 12, 11));
   hero('hero_sad', LEGS.stand, 1, (r) => { r[7] = '...kmmksssksk...'; r[8] = '...kdmkssSSsk...'; return r; });
+
+  // Player 2 (online co-op): same hero, rose-and-gold outfit
+  const hero2 = (key: string, legs: string[], bob = 0, mod?: (rows: string[]) => string[]) => {
+    let rows = [...HERO_TOP, ...legs];
+    if (mod) rows = mod(rows);
+    if (bob > 0) rows = ['................', ...rows.slice(0, 13), ...rows.slice(14)];
+    makeSprite(scene, key, rows, HERO2_PAL, { width: 16 });
+  };
+  hero2('hero2_idle0', LEGS.stand);
+  hero2('hero2_idle1', LEGS.stand, 1);
+  hero2('hero2_walk0', LEGS.fwd);
+  hero2('hero2_walk1', LEGS.stand, 1);
+  hero2('hero2_walk2', LEGS.back);
+  hero2('hero2_walk3', LEGS.stand, 1);
+  hero2('hero2_dead', LEGS.wide, 0, (r) => { r[7] = '...kmmksxsxsk...'; r[8] = '...kdmkskkksk...'; return r; });
+  const hero2Src = scene.textures.get('hero2_idle0').getSourceImage() as HTMLCanvasElement;
+  makeCanvas(scene, 'hero2_face', 12, 11, (c) => c.drawImage(hero2Src, 2, 1, 12, 11, 0, 0, 12, 11));
 
   // Lover frames (24x32): mirrored top + legs
   const lover = (key: string, legs: string[], mod?: (rows: string[]) => string[], bob = false) => {

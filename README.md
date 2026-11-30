@@ -61,13 +61,35 @@ Character colors (hair, outfit, eyes) are the palettes `QUEEN_PAL`, `LOVER_PAL` 
 | Interact      | E                             | USE button (contextual)    |
 | Pause         | Esc / P / pause button        | Pause button               |
 
+## Online co-op (2 players, 2 devices)
+
+Main menu → **เล่นออนไลน์ 2 คน**.
+
+1. One player picks **สร้างห้อง** and gets a 5-letter room code (or copies an invite link, `?room=CODE`).
+2. The other picks **เข้าร่วมห้อง** and types the code, or just opens the invite link.
+3. The room creator starts a new game (or continues the last co-op save).
+
+How it plays:
+- Player 2 is a second hero in a rose-and-gold outfit. Both use the normal controls on their own device.
+- Monsters target the nearest hero and have more HP (x1.45, bosses x1.6).
+- When a room locks, a hero who stayed outside is pulled in.
+- A hero at 0 HP falls instead of dying. The partner stands next to them for about 2 seconds to revive them; clearing the room also revives them. Game over only happens when both are down.
+- Each player picks their own perk between stages. Notes are read on your own screen only.
+- The pause menu does not stop the world for your partner. Only the room creator can restart a stage.
+- If the guest disconnects, the room creator keeps playing alone.
+
+How it works: the room creator's browser runs the whole game (host). The guest moves its own hero locally and sends inputs; the host sends back the world about 20 times a second (`src/net/`).
+Connections are peer-to-peer over WebRTC (PeerJS). The free PeerJS cloud server is only used to find each other, so no server of your own is needed and it works on GitHub Pages.
+A few strict networks (some office or mobile carrier NATs) block direct WebRTC connections. If joining fails, try another network such as home Wi-Fi.
+
 ## Project structure
 
 ```
 src/
   main.ts                 entry: creates the Phaser game, audio unlock
   game/                   config.ts (Phaser config), constants.ts
-  scenes/                 Boot, Menu, Intro, Game, HUD, Pause, Settings, Upgrade, GameOver, Ending
+  scenes/                 Boot, Menu, Lobby, Intro, Game, HUD, Pause, Settings, Upgrade, GameOver, Ending
+  net/                    online co-op: Net (PeerJS), Coop (session + scene flow), Mirror (world sync)
   entities/               Player, Enemy, DemonQueen, Projectile
   weapons/WeaponSystem.ts melee arcs, bullet deflection, ranged patterns, crits
   systems/                DungeonGenerator, EnemyAI, ProgressionSystem (save data), Fx, Settings, InputState
@@ -87,5 +109,5 @@ In game, press **K** (or long-press the minimap on a phone) to defeat every mons
 
 ## Save data
 
-Saved in `localStorage`: settings, the stage checkpoint (Continue / Retry Stage), the boss checkpoint (Retry Boss Fight) and achievements.
+Saved in `localStorage`: settings, the stage checkpoint (Continue / Retry Stage), the boss checkpoint (Retry Boss Fight), the co-op checkpoint (in the room creator's browser) and achievements.
 To reset, clear the site data in the browser.

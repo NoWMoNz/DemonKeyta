@@ -19,3 +19,11 @@ html, body {
 @media (orientation: portrait) and (pointer: coarse) {
   #rotate { display: flex; }
 }
+
+/* room code box in the online lobby (drawn over the canvas) */
+.room-input {
+  position: fixed; z-index: 5; box-sizing: border-box; margin: 0; padding: 0;
+  background: transparent; border: none; outline: none; text-align: center;
+  color: #f4eee0; caret-color: #f0c040; letter-spacing: 0.3em; text-transform: uppercase;
+  font-family: 'Press Start 2P', monospace; -webkit-user-select: text; user-select: text;
+}

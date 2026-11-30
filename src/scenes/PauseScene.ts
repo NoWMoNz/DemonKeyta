@@ -5,6 +5,7 @@ import { Audio } from '../audio/AudioEngine';
 import { Progress } from '../systems/ProgressionSystem';
 import { PERKS } from '../data/perks';
 import type { GameScene } from './GameScene';
+import { Coop } from '../net/Coop';
 
 export class PauseScene extends Phaser.Scene {
   constructor() { super('Pause'); }
@@ -23,29 +24,35 @@ export class PauseScene extends Phaser.Scene {
     text(this, GAME_W / 2, y + 68, perks ? `พลังเสริม: ${perks}` : 'ยังไม่มีพลังเสริม', 8, TEXT_COLORS.purple, { wordWrap: { width: w - 30 }, align: 'center' }).setOrigin(0.5, 0);
 
     let row = y + 108;
+    const coop = Coop.active;
+    if (coop) text(this, GAME_W / 2, y + 90, 'เล่นออนไลน์: เกมยังเดินต่อ คู่หูเล่นได้ตามปกติ', 8, TEXT_COLORS.pink).setOrigin(0.5, 0);
     const resume = () => {
       Audio.setDuck(1);
       this.scene.stop();
       this.scene.resume('Game');
     };
-    const buttons = [
-      new Button(this, GAME_W / 2, row, 'เล่นต่อ', resume, 200),
-      new Button(this, GAME_W / 2, (row += 32), 'เริ่มด่านนี้ใหม่', () => {
+    const buttons = [new Button(this, GAME_W / 2, row, 'เล่นต่อ', resume, 200)];
+    if (!coop || Coop.isHost) {
+      buttons.push(new Button(this, GAME_W / 2, (row += 32), coop ? 'เริ่มด่านนี้ใหม่ (ทั้งคู่)' : 'เริ่มด่านนี้ใหม่', () => {
         Audio.setDuck(1);
+        this.scene.stop('Settings');
+        if (coop) { Coop.startStage(Coop.restore() ?? gs.runs); return; }
         const r = Progress.restoreCheckpoint();
         this.scene.stop('HUD');
-        this.scene.stop('Settings');
         this.scene.start('Game', { run: r ?? undefined });
-      }, 200),
+      }, 200));
+    }
+    buttons.push(
       new Button(this, GAME_W / 2, (row += 32), 'ตั้งค่า', () => this.scene.launch('Settings'), 200),
-      new Button(this, GAME_W / 2, (row += 32), 'เมนูหลัก', () => {
+      new Button(this, GAME_W / 2, (row += 32), coop ? 'ออกจากห้อง / เมนูหลัก' : 'เมนูหลัก', () => {
         Audio.setDuck(1);
+        if (coop) Coop.end();
         this.scene.stop('HUD');
         this.scene.stop('Game');
         this.scene.stop('Settings');
         this.scene.start('Menu');
       }, 200, 26, 0x3a1a2a),
-    ];
+    );
     keyboardMenu(this, buttons);
     this.input.keyboard?.on('keydown-ESC', () => { if (!this.scene.isActive('Settings')) resume(); });
     this.input.keyboard?.on('keydown-P', resume);

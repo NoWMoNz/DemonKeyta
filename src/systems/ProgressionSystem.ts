@@ -45,6 +45,8 @@ export function newRun(): RunState {
 interface SaveData {
   snapshot: RunState | null; // state at the start of the furthest stage reached
   bossSnapshot?: RunState | null; // state when entering the current stage's boss room
+  coopSnapshot?: RunState[] | null; // online co-op: [host, guest] at the start of the furthest stage
+  coopBossSnapshot?: RunState[] | null; // online co-op: [host, guest] when entering the boss room
   endingSeen: boolean;
   achievements: string[];
   totalDeaths: number;

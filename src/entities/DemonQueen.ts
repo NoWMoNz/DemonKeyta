@@ -138,7 +138,8 @@ export class DemonQueen extends Enemy {
     this.cd -= dt;
     this.vx = 0; this.vy = 0;
     const s = this.scene;
-    const p = s.player;
+    const p = s.targetFor(this);
+    if (!p) { this.setVelocity(0, 0); return; }
     const speedMul = [1, 1.35, 1.6][this.phase];
     const atkMul = [1, 0.85, 0.7][this.phase];
 
@@ -237,8 +238,9 @@ export class DemonQueen extends Enemy {
       case 'hex': {
         if (this.t <= 0) {
           const lead = this.k === 0 ? 0 : 20;
-          const p = s.player;
-          const tx = p.x + Math.sign(p.body!.velocity.x) * lead, ty = p.y + Math.sign(p.body!.velocity.y) * lead;
+          const p = s.targetFor(this);
+          if (!p) { this.finish(500); break; }
+          const tx = p.x + Math.sign(Math.round(p.vx)) * lead, ty = p.y + Math.sign(Math.round(p.vy)) * lead;
           s.telegraphCircle(tx, ty, 24, 1000, 2, 0xff40a0);
           Audio.sfx('telegraph', 60);
           this.k++; this.t = 300;

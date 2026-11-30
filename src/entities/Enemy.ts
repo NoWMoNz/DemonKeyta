@@ -39,7 +39,9 @@ export class Enemy extends Phaser.Physics.Arcade.Sprite {
     this.elite = !!opts.elite;
     this.minion = !!opts.minion;
     const stageHpMul = 1 + scene.stageIndex * 0.15;
-    this.maxHp = this.hp = def.hp * (def.boss ? 1 : stageHpMul) * (this.elite ? 2.6 : 1);
+    // two heroes: tougher monsters (bosses a bit more, since both focus them)
+    const coopMul = scene.heroCount > 1 ? (def.boss ? 1.6 : 1.45) : 1;
+    this.maxHp = this.hp = def.hp * (def.boss ? 1 : stageHpMul) * (this.elite ? 2.6 : 1) * coopMul;
     this.baseScale = def.scale * (this.elite ? 1.3 : 1);
     scene.add.existing(this);
     scene.physics.add.existing(this);

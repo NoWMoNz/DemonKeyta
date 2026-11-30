@@ -14,6 +14,12 @@ export function rollDamage(p: Player, base: number) {
   return { dmg, crit };
 }
 
+/** The guest already played its own weapon sound and screen shake: don't send them back. */
+function attackSfx(s: GameScene, p: Player, name: WeaponDef['sfx']) {
+  if (p.kind === 'remote') s.withoutNetSfx(() => Audio.sfx(name));
+  else Audio.sfx(name);
+}
+
 export function playerAttack(s: GameScene, p: Player, w: WeaponDef) {
   if (w.kind === 'melee') melee(s, p, w);
   else ranged(s, p, w);
@@ -25,8 +31,8 @@ function melee(s: GameScene, p: Player, w: WeaponDef) {
   const ox = p.x, oy = p.y + 1;
   p.swingSign *= -1;
   p.swing = (arc / 2) * p.swingSign;
-  Audio.sfx(w.sfx);
-  if (w.shake) s.fx.shake(w.shake, 80);
+  attackSfx(s, p, w.sfx);
+  if (w.shake) s.shakeFor(p, w.shake, 80);
 
   // slash visual
   const sx = ox + Math.cos(p.aim) * reach * 0.45;
@@ -47,7 +53,7 @@ function melee(s: GameScene, p: Player, w: WeaponDef) {
     e.hit(dmg, a, w.knockback, crit);
     hitAny = true;
   }
-  if (hitAny) s.fx.shake(0.003, 60);
+  if (hitAny) s.shakeFor(p, 0.003, 60);
 
   // deflect enemy bullets (Soul-Knight-style melee parry)
   let deflected = 0;
@@ -100,8 +106,8 @@ function ranged(s: GameScene, p: Player, w: WeaponDef) {
     if (w.homing) b.homingTarget = () => s.nearestEnemy(b.x, b.y, 140);
   }
   p.recoil = w.id === 'shotgun' ? 5 : w.id === 'crossbow' ? 3 : 2;
-  Audio.sfx(w.sfx);
-  if (w.shake) s.fx.shake(w.shake, 90);
+  attackSfx(s, p, w.sfx);
+  if (w.shake) s.shakeFor(p, w.shake, 90);
   const m = s.add.image(ox, oy, 'muzzle').setDepth(DEPTH.FX).setRotation(p.aim)
     .setTint(w.id === 'staff' ? 0x80e0ff : 0xffffff).setBlendMode(Phaser.BlendModes.ADD);
   s.tweens.add({ targets: m, alpha: 0, scale: 1.4, duration: 70, onComplete: () => m.destroy() });

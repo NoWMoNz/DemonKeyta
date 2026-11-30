@@ -10,6 +10,7 @@ import { SettingsScene } from '../scenes/SettingsScene';
 import { UpgradeScene } from '../scenes/UpgradeScene';
 import { GameOverScene } from '../scenes/GameOverScene';
 import { EndingScene } from '../scenes/EndingScene';
+import { LobbyScene } from '../scenes/LobbyScene';
 
 export const gameConfig: Phaser.Types.Core.GameConfig = {
   type: Phaser.AUTO,
@@ -29,5 +30,5 @@ export const gameConfig: Phaser.Types.Core.GameConfig = {
   },
   input: { activePointers: 4 },
   fps: { target: 60 },
-  scene: [BootScene, MenuScene, IntroScene, GameScene, HUDScene, PauseScene, SettingsScene, UpgradeScene, GameOverScene, EndingScene],
+  scene: [BootScene, MenuScene, IntroScene, GameScene, HUDScene, PauseScene, SettingsScene, UpgradeScene, GameOverScene, EndingScene, LobbyScene],
 };

@@ -46,6 +46,9 @@ export class HUDScene extends Phaser.Scene {
   private hpShown = 0;
   private buffTexts: Phaser.GameObjects.Text[] = [];
   private buffIcons: Phaser.GameObjects.Image[] = [];
+  private partnerFace: Phaser.GameObjects.Image | null = null;
+  private partnerText: Phaser.GameObjects.Text | null = null;
+  private downText: Phaser.GameObjects.Text | null = null;
 
   constructor() { super('HUD'); }
 
@@ -76,7 +79,7 @@ export class HUDScene extends Phaser.Scene {
 
     this.g = this.add.graphics().setDepth(1);
     // portrait + bars (drawn in update); icons and numbers sit on top
-    this.portrait = this.add.image(29, 29, 'hero_face').setScale(3).setDepth(1);
+    this.portrait = this.add.image(29, 29, `${gs.player.tex}_face`).setScale(3).setDepth(1);
     this.heartIcon = this.add.image(58, 18, 'heart').setScale(1.1).setDepth(1);
     this.add.image(58, 36, 'buff_shield').setScale(0.75).setDepth(1);
     const num = { stroke: '#07050c', strokeThickness: 3 };
@@ -95,10 +98,20 @@ export class HUDScene extends Phaser.Scene {
     // boss bar
     this.bossName = text(this, GAME_W / 2, 24, '', 8, TEXT_COLORS.pink, { stroke: '#07050c', strokeThickness: 4 }).setOrigin(0.5, 0).setVisible(false).setDepth(2);
 
-    // buffs
+    // online co-op: the partner's mini panel sits under ours and pushes the buffs down
+    const coop = gs.mode !== 'solo';
+    this.partnerFace = null; this.partnerText = null; this.downText = null;
+    if (coop) {
+      this.partnerFace = this.add.image(20, 66, gs.player.tex === 'hero' ? 'hero2_face' : 'hero_face').setScale(1.5).setDepth(1);
+      this.partnerText = text(this, 34, 59, 'คู่หู', 8, gs.player.tex === 'hero' ? TEXT_COLORS.pink : TEXT_COLORS.blue, { stroke: '#07050c', strokeThickness: 3 }).setDepth(2);
+      this.downText = text(this, GAME_W / 2, GAME_H - 70, 'คุณล้มแล้ว... รอคู่หูมายืนข้าง ๆ เพื่อชุบชีวิต', 8, TEXT_COLORS.pink, { stroke: '#000', strokeThickness: 4 })
+        .setOrigin(0.5).setDepth(5).setVisible(false);
+      this.tweens.add({ targets: this.downText, alpha: 0.5, duration: 700, yoyo: true, repeat: -1 });
+    }
+    const buffY = coop ? 92 : 62;
     for (let i = 0; i < 3; i++) {
-      this.buffIcons.push(this.add.image(18 + i * 30, 62, 'buff_rage').setVisible(false).setDepth(1));
-      this.buffTexts.push(text(this, 28 + i * 30, 58, '', 8, '#ffffff', { stroke: '#07050c', strokeThickness: 3 }).setVisible(false).setDepth(1));
+      this.buffIcons.push(this.add.image(18 + i * 30, buffY, 'buff_rage').setVisible(false).setDepth(1));
+      this.buffTexts.push(text(this, 28 + i * 30, buffY - 4, '', 8, '#ffffff', { stroke: '#07050c', strokeThickness: 3 }).setVisible(false).setDepth(1));
     }
 
     // pause button
@@ -434,6 +447,7 @@ export class HUDScene extends Phaser.Scene {
     }
 
     this.drawMinimap(g, touch);
+    this.drawPartner(gs, g, _t);
 
     // crosshair
     const ptr = this.input.activePointer;
@@ -443,6 +457,37 @@ export class HUDScene extends Phaser.Scene {
     else this.input.setDefaultCursor('default');
 
     if (this.touch.interact) this.setInteractAvailable(this.interactAvailable);
+  }
+
+  /** Online co-op: partner HP, an arrow toward them when off screen, and the "you're down" hint. */
+  private drawPartner(gs: GameScene, g: Phaser.GameObjects.Graphics, t: number) {
+    const info = gs.partnerInfo();
+    this.partnerFace?.setVisible(!!info);
+    this.partnerText?.setVisible(!!info);
+    this.downText?.setVisible(!!info && gs.player.dead);
+    if (!info) return;
+    const color = info.tex === 'hero2' ? 0xf07ac0 : 0x6f9cf0;
+    drawPanel(g, 6, 54, 132, 26, 0x150f24, color, 0.85);
+    this.partnerFace!.setTint(info.dead ? 0x606070 : 0xffffff);
+    this.drawBar(g, 74, 62, 58, 6, info.dead ? 0 : info.hp / info.maxHp, info.hp / info.maxHp, [0xe04848, 0xff9a9a, 0x9a2030, 0x2a0810], info.maxHp);
+    this.drawBar(g, 74, 71, 58, 3, info.maxArmor ? info.armor / info.maxArmor : 0, 0, [0x8fa8c8, 0xe0ecff, 0x506078, 0x101826], 1);
+    this.partnerText!.setText(info.dead ? 'คู่หูล้ม!' : 'คู่หู');
+
+    // arrow at the screen edge when the partner is out of view
+    const cam = gs.cameras.main;
+    const v = cam.worldView;
+    if (v.contains(info.x, info.y)) return;
+    const cx = GAME_W / 2, cy = GAME_H / 2;
+    const sx = (info.x - v.x) * cam.zoom, sy = (info.y - v.y) * cam.zoom;
+    const a = Math.atan2(sy - cy, sx - cx);
+    const m = 26;
+    const k = Math.min(Math.abs((cx - m) / (Math.cos(a) || 1e-6)), Math.abs((cy - m) / (Math.sin(a) || 1e-6)));
+    const ax = cx + Math.cos(a) * k, ay = cy + Math.sin(a) * k;
+    const pulse = info.dead ? 0.6 + Math.sin(t / 120) * 0.4 : 0.9;
+    const tip = (d: number, off: number) => ({ x: ax + Math.cos(a + off) * d, y: ay + Math.sin(a + off) * d });
+    const p1 = tip(10, 0), p2 = tip(7, 2.4), p3 = tip(7, -2.4);
+    g.fillStyle(0x07050c, 0.8).fillCircle(ax, ay, 8);
+    g.fillStyle(info.dead ? 0xff4060 : color, pulse).fillTriangle(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y);
   }
 
   private drawMinimap(g: Phaser.GameObjects.Graphics, touch: boolean) {

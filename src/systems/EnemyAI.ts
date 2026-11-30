@@ -16,7 +16,8 @@ function moveToward(e: Enemy, tx: number, ty: number, speed: number) {
 }
 
 function aimed(e: Enemy, count: number, spreadDeg: number, speed: number, tex: string, dmg: number, extra = 0) {
-  const p = e.scene.player;
+  const p = e.scene.targetFor(e);
+  if (!p) return;
   const base = angleTo(e.x, e.y, p.x, p.y) + extra;
   const spread = Phaser.Math.DegToRad(spreadDeg);
   for (let i = 0; i < count; i++) {
@@ -31,14 +32,14 @@ function ring(e: Enemy, count: number, speed: number, tex: string, dmg: number, 
 
 export function runAI(e: Enemy, dt: number, time: number) {
   const s = e.scene;
-  const p = s.player;
+  const p = s.targetFor(e);
+  e.t -= dt;
+  e.cd -= dt;
+  if (!p) return;
   const d = dist(e.x, e.y, p.x, p.y);
   const pa = angleTo(e.x, e.y, p.x, p.y);
   const def = e.def;
   const eliteMul = e.elite ? 0.8 : 1; // elites attack a bit faster
-  e.t -= dt;
-  e.cd -= dt;
-  if (p.dead) return;
 
   switch (def.behavior) {
     // ------------------------------------------------------------ SLIME
