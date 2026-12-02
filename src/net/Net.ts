@@ -1,8 +1,10 @@
 import Peer, { DataConnection } from 'peerjs';
+import { iceServers, FORCE_RELAY } from './turn';
 
 /**
  * Thin wrapper over PeerJS (WebRTC data channel) for 2-player online co-op.
- * The free PeerJS cloud broker is only used to find each other; game data then flows peer-to-peer.
+ * The free PeerJS cloud broker is only used to find each other; game data then flows peer-to-peer,
+ * or through a TURN relay when the networks don't allow a direct connection (see turn.ts).
  * The host runs the real game; the guest sends its inputs and draws what the host sends back.
  */
 export type Role = 'host' | 'guest';
@@ -33,14 +35,15 @@ export const Net = {
   get isGuest() { return this.role === 'guest'; },
 
   /** Create a room. Resolves with the room code; `onJoin` fires when the partner connects. */
-  host(onJoin: () => void): Promise<string> {
+  async host(onJoin: () => void): Promise<string> {
     this.leave();
     this.role = 'host';
+    const config: RTCConfiguration = { iceServers: await iceServers(), iceTransportPolicy: FORCE_RELAY ? 'relay' : 'all' };
     return new Promise((resolve, reject) => {
       let tries = 0;
       const attempt = () => {
         const code = randomCode();
-        const peer = new Peer(PREFIX + code, { debug: 0 });
+        const peer = new Peer(PREFIX + code, { debug: 0, config });
         this.peer = peer;
         peer.on('open', () => { this.code = code; resolve(code); });
         peer.on('connection', (c) => {
@@ -59,14 +62,16 @@ export const Net = {
   },
 
   /** Join a room by code. Resolves once the data channel is open. */
-  join(code: string): Promise<void> {
+  async join(code: string): Promise<void> {
     this.leave();
     this.role = 'guest';
     code = code.trim().toUpperCase();
+    const config: RTCConfiguration = { iceServers: await iceServers(), iceTransportPolicy: FORCE_RELAY ? 'relay' : 'all' };
     return new Promise((resolve, reject) => {
-      const peer = new Peer({ debug: 0 });
+      const peer = new Peer({ debug: 0, config });
       this.peer = peer;
-      const timer = setTimeout(() => reject(new Error('timeout')), 15000);
+      // going through a relay can take a while on mobile data
+      const timer = setTimeout(() => reject(new Error('timeout')), 25000);
       peer.on('open', () => {
         const c = peer.connect(PREFIX + code, { reliable: true, serialization: 'json' });
         this.bind(c);

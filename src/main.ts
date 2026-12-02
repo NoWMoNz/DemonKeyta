@@ -24,8 +24,9 @@ window.addEventListener('contextmenu', (e) => e.preventDefault());
 
 // expose for debugging / automated tests in dev only
 if (import.meta.env.DEV) {
-  const w = window as unknown as { game: Phaser.Game; __input: typeof Input; __coop: typeof Coop };
+  const w = window as unknown as { game: Phaser.Game; __input: typeof Input; __coop: typeof Coop; __net: typeof Net };
   w.game = game;
   w.__input = Input;
   w.__coop = Coop;
+  w.__net = Net;
 }

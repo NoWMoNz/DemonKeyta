@@ -149,7 +149,7 @@ export class LobbyScene extends Phaser.Scene {
       if (!this.scene.isActive()) return;
       const type = (e as { type?: string })?.type;
       this.showJoin(code);
-      this.say(type === 'peer-unavailable' ? 'ไม่พบห้องนี้ เช็กรหัสอีกที (หรือให้คู่หูสร้างห้องใหม่)' : 'เชื่อมต่อไม่สำเร็จ ลองใหม่อีกครั้ง', TEXT_COLORS.red);
+      this.say(type === 'peer-unavailable' ? 'ไม่พบห้องนี้ เช็กรหัสอีกที (หรือให้คู่หูสร้างห้องใหม่)' : 'เชื่อมต่อไม่สำเร็จ ลองใหม่ หรือลองเปลี่ยนไปใช้ Wi-Fi', TEXT_COLORS.red);
       return;
     }
     if (!this.scene.isActive()) { Net.leave(); return; }

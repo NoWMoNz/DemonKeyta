@@ -80,7 +80,8 @@ How it plays:
 
 How it works: the room creator's browser runs the whole game (host). The guest moves its own hero locally and sends inputs; the host sends back the world about 20 times a second (`src/net/`).
 Connections are peer-to-peer over WebRTC (PeerJS). The free PeerJS cloud server is only used to find each other, so no server of your own is needed and it works on GitHub Pages.
-A few strict networks (some office or mobile carrier NATs) block direct WebRTC connections. If joining fails, try another network such as home Wi-Fi.
+Mobile data and some Wi-Fi networks block direct connections. Then the game data goes through a TURN relay (a free Metered account, over TCP/TLS). The credentials link is `METERED_URL` in `src/net/turn.ts`; leave it empty to allow direct connections only.
+To test the relay locally, open the dev server with `?relay=1`. This forces every connection through it.
 
 ## Project structure
 
